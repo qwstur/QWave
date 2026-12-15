@@ -7,6 +7,7 @@ import com.example.data.model.Track
 import com.example.data.model.upgradeArtworkUrl
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -23,18 +24,28 @@ class InnerTubeClient(httpClient: OkHttpClient) {
 
     // Fast-fail client so ISP-throttled/blocked YouTube endpoints never stall stream resolution
     private val fastHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
-        .callTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
+        .connectTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .readTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .callTimeout(4000, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    private val fastSearchHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(1800, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .readTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .callTimeout(2600, java.util.concurrent.TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
     suspend fun searchMusicTracks(query: String, limit: Int = 25): Result<List<Track>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val ytMusicResults = searchYouTubeMusicSongs(query, limit)
-                if (ytMusicResults.isNotEmpty()) return@runCatching ytMusicResults
-                searchYouTubeGeneral(query, limit)
+                coroutineScope {
+                    val musicDef = async { searchYouTubeMusicSongs(query, limit, fastSearchHttpClient) }
+                    val musicResults = musicDef.await()
+                    if (musicResults.isNotEmpty()) return@coroutineScope musicResults
+                    searchYouTubeGeneral(query, limit, fastSearchHttpClient)
+                }
             }
         }
 
@@ -157,7 +168,24 @@ class InnerTubeClient(httpClient: OkHttpClient) {
         quality: AudioQuality,
         includeVideoCanvas: Boolean
     ): InnerTubeResolveOutcome = withContext(Dispatchers.IO) {
-        val primaryProfiles = listOf(
+        val vrProfile = ClientProfile(
+            name = "ANDROID_VR",
+            version = "1.61.48",
+            userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            clientId = "28",
+            deviceMake = "Oculus",
+            deviceModel = "Quest 3",
+            osName = "Android",
+            osVersion = "12L"
+        )
+        // ANDROID_VR works without PoToken and avoids full-GET 403 blocks from mobile clients
+        when (val vrOutcome = fetchPlayerWithProfile(videoId, vrProfile, quality, includeVideoCanvas)) {
+            is InnerTubeResolveOutcome.Success -> return@withContext vrOutcome
+            is InnerTubeResolveOutcome.GeoBlocked -> return@withContext vrOutcome
+            InnerTubeResolveOutcome.Unavailable -> Unit
+        }
+
+        val fallbackProfiles = listOf(
             ClientProfile(
                 name = "ANDROID",
                 version = "20.10.38",
@@ -180,10 +208,10 @@ class InnerTubeClient(httpClient: OkHttpClient) {
             )
         )
 
-        val raced = coroutineScope {
+        coroutineScope {
             val winner = CompletableDeferred<InnerTubeResolveOutcome.Success?>()
             var geoFallback: InnerTubeResolveOutcome.GeoBlocked? = null
-            val jobs = primaryProfiles.map { profile ->
+            val jobs = fallbackProfiles.map { profile ->
                 launch {
                     when (val outcome = fetchPlayerWithProfile(videoId, profile, quality, includeVideoCanvas)) {
                         is InnerTubeResolveOutcome.Success -> winner.complete(outcome)
@@ -198,24 +226,7 @@ class InnerTubeClient(httpClient: OkHttpClient) {
             }
             val found = winner.await()
             coroutineContext.cancelChildren()
-            found ?: geoFallback
-        }
-        if (raced is InnerTubeResolveOutcome.Success) return@withContext raced
-
-        val vrProfile = ClientProfile(
-            name = "ANDROID_VR",
-            version = "1.61.48",
-            userAgent = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            clientId = "28",
-            deviceMake = "Oculus",
-            deviceModel = "Quest 3",
-            osName = "Android",
-            osVersion = "12L"
-        )
-        when (val vrOutcome = fetchPlayerWithProfile(videoId, vrProfile, quality, includeVideoCanvas)) {
-            is InnerTubeResolveOutcome.Success -> vrOutcome
-            is InnerTubeResolveOutcome.GeoBlocked -> vrOutcome
-            InnerTubeResolveOutcome.Unavailable -> raced ?: InnerTubeResolveOutcome.Unavailable
+            found ?: geoFallback ?: InnerTubeResolveOutcome.Unavailable
         }
     }
 
@@ -223,7 +234,7 @@ class InnerTubeClient(httpClient: OkHttpClient) {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", userAgent)
-            .header("Range", "bytes=0-1")
+            .header("Range", "bytes=0-32767")
             .get()
             .build()
         fastHttpClient.newCall(req).execute().use { resp ->
@@ -352,6 +363,7 @@ class InnerTubeClient(httpClient: OkHttpClient) {
                     audioUrl = finalAudio,
                     videoCanvasUrl = bestVideoUrl,
                     videoCanvasUserAgent = if (bestVideoUrl != null) profile.userAgent else null,
+                    audioUserAgent = profile.userAgent,
                     source = StreamSource.INNERTUBE,
                     youtubeVideoId = videoId,
                     mimeType = bestAudioMime
@@ -379,7 +391,11 @@ class InnerTubeClient(httpClient: OkHttpClient) {
         matched?.youtubeVideoId
     }
 
-    private fun searchYouTubeMusicSongs(query: String, limit: Int): List<Track> = runCatching {
+    private fun searchYouTubeMusicSongs(
+        query: String,
+        limit: Int,
+        client: OkHttpClient = fastHttpClient
+    ): List<Track> = runCatching {
         val payload = JSONObject().apply {
             put("query", query)
             put("params", "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D") // Songs filter
@@ -406,7 +422,7 @@ class InnerTubeClient(httpClient: OkHttpClient) {
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        fastHttpClient.newCall(req).execute().use { response ->
+        client.newCall(req).execute().use { response ->
             if (!response.isSuccessful) return@runCatching emptyList()
             val root = JSONObject(response.body?.string().orEmpty())
             val found = mutableListOf<Track>()
@@ -415,7 +431,11 @@ class InnerTubeClient(httpClient: OkHttpClient) {
         }
     }.getOrDefault(emptyList())
 
-    private fun searchYouTubeGeneral(query: String, limit: Int): List<Track> = runCatching {
+    private fun searchYouTubeGeneral(
+        query: String,
+        limit: Int,
+        client: OkHttpClient = fastHttpClient
+    ): List<Track> = runCatching {
         val payload = JSONObject().apply {
             put("query", query)
             put(
@@ -438,7 +458,7 @@ class InnerTubeClient(httpClient: OkHttpClient) {
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        fastHttpClient.newCall(req).execute().use { response ->
+        client.newCall(req).execute().use { response ->
             if (!response.isSuccessful) return@runCatching emptyList()
             val root = JSONObject(response.body?.string().orEmpty())
             val found = mutableListOf<Track>()

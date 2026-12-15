@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.content.res.Configuration
 import android.os.Build
+import android.view.LayoutInflater
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
@@ -142,6 +143,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -520,10 +522,10 @@ private fun ImmersiveWaveformPlayerLayout(
                     .background(
                         Brush.verticalGradient(
                             colorStops = arrayOf(
-                                0.0f to baseObsidian.copy(alpha = 0.24f),
-                                0.22f to Color.Transparent,
-                                0.62f to baseObsidian.copy(alpha = if (showLyrics) 0.55f else 0.22f),
-                                0.88f to baseObsidian.copy(alpha = 0.78f),
+                                0.0f to baseObsidian.copy(alpha = 0.22f),
+                                0.24f to Color.Transparent,
+                                0.62f to baseObsidian.copy(alpha = if (showLyrics) 0.38f else 0.20f),
+                                0.88f to baseObsidian.copy(alpha = 0.72f),
                                 1.0f to Color.Transparent
                             )
                         )
@@ -1111,26 +1113,28 @@ private fun ClassicOrGlassPlayerLayout(
         }
 
         if (showVideoCanvas) {
+            var isVideoCanvasReady by remember(playback.videoCanvasUrl) { mutableStateOf(false) }
             VideoCanvasBackground(
                 videoUrl = playback.videoCanvasUrl!!,
                 userAgent = playback.videoCanvasUserAgent,
                 isAudioPlaying = playback.isPlaying,
-                initialPositionMs = positionMsFlow.value
+                initialPositionMs = positionMsFlow.value,
+                onFrameReadyChanged = { isVideoCanvasReady = it }
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                bgBase.copy(alpha = 0.65f),
-                                bgBase.copy(alpha = 0.45f),
-                                bgBase.copy(alpha = 0.88f),
-                                bgBase.copy(alpha = 0.96f)
+            if (isVideoCanvasReady) {
+                val veilTop = artworkPalette.surfaceTint.copy(alpha = if (showLyrics) 0.42f else 0.30f)
+                val veilMid = bgBase.copy(alpha = if (showLyrics) 0.46f else 0.34f)
+                val veilBottom = bgBase.copy(alpha = if (showLyrics) 0.76f else 0.72f)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(veilTop, veilMid, veilBottom)
                             )
                         )
-                    )
-            )
+                )
+            }
         }
 
         Column(
@@ -2436,11 +2440,19 @@ private fun VideoCanvasBackground(
     videoUrl: String,
     userAgent: String? = null,
     isAudioPlaying: Boolean,
-    initialPositionMs: Long = 0L
+    initialPositionMs: Long = 0L,
+    onFrameReadyChanged: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasVideoError by remember(videoUrl) { mutableStateOf(false) }
+    var isFirstFrameRendered by remember(videoUrl) { mutableStateOf(false) }
+    var hasValidVideoSize by remember(videoUrl) { mutableStateOf(false) }
+    val latestOnFrameReady by rememberUpdatedState(onFrameReadyChanged)
+
+    LaunchedEffect(isFirstFrameRendered, hasValidVideoSize, hasVideoError) {
+        latestOnFrameReady(!hasVideoError && isFirstFrameRendered && hasValidVideoSize)
+    }
 
     val canvasPlayer = remember(videoUrl, userAgent) {
         val okHttp = (context.applicationContext as QwstursApp).mediaOkHttpClient
@@ -2467,8 +2479,19 @@ private fun VideoCanvasBackground(
 
     DisposableEffect(lifecycleOwner, canvasPlayer) {
         val playerListener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                isFirstFrameRendered = true
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    hasValidVideoSize = true
+                }
+            }
+
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 hasVideoError = true
+                latestOnFrameReady(false)
             }
         }
         canvasPlayer.addListener(playerListener)
@@ -2486,6 +2509,7 @@ private fun VideoCanvasBackground(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            latestOnFrameReady(false)
             canvasPlayer.removeListener(playerListener)
             lifecycleOwner.lifecycle.removeObserver(observer)
             canvasPlayer.release()
@@ -2493,11 +2517,17 @@ private fun VideoCanvasBackground(
     }
 
     if (!hasVideoError) {
+        val readyAlpha by animateFloatAsState(
+            targetValue = if (isFirstFrameRendered && hasValidVideoSize) 1f else 0f,
+            animationSpec = tween(durationMillis = 260),
+            label = "videoCanvasReadyAlpha"
+        )
         AndroidView(
             factory = { ctx ->
-                PlayerView(ctx).apply {
+                (LayoutInflater.from(ctx).inflate(R.layout.video_canvas_player_view, null) as PlayerView).apply {
                     useController = false
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
                     player = canvasPlayer
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2510,7 +2540,9 @@ private fun VideoCanvasBackground(
                     view.player = canvasPlayer
                 }
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { alpha = readyAlpha }
         )
     }
 }
@@ -2610,21 +2642,45 @@ private fun LandscapeFullPlayerLayout(
                     center = Offset(w * 0.28f, h * 0.50f),
                     radius = (w.coerceAtLeast(h) * 0.62f).coerceAtLeast(1f)
                 )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            artworkPalette.secondaryGlow.copy(alpha = 0.26f * gradStrength),
+                            ambientColor.copy(alpha = 0.10f * gradStrength),
+                            Color.Transparent
+                        ),
+                        center = Offset(w * 0.78f, h * 0.42f),
+                        radius = (w.coerceAtLeast(h) * 0.58f).coerceAtLeast(1f)
+                    ),
+                    center = Offset(w * 0.78f, h * 0.42f),
+                    radius = (w.coerceAtLeast(h) * 0.58f).coerceAtLeast(1f)
+                )
             }
         }
 
         if (showVideoCanvas) {
+            var isVideoCanvasReady by remember(playback.videoCanvasUrl) { mutableStateOf(false) }
             VideoCanvasBackground(
                 videoUrl = playback.videoCanvasUrl!!,
                 userAgent = playback.videoCanvasUserAgent,
                 isAudioPlaying = playback.isPlaying,
-                initialPositionMs = positionMsFlow.value
+                initialPositionMs = positionMsFlow.value,
+                onFrameReadyChanged = { isVideoCanvasReady = it }
             )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(baseObsidian.copy(alpha = 0.64f))
-            )
+            if (isVideoCanvasReady) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    artworkPalette.surfaceTint.copy(alpha = 0.30f),
+                                    baseObsidian.copy(alpha = 0.50f)
+                                )
+                            )
+                        )
+                )
+            }
         }
 
         Row(
@@ -2662,13 +2718,24 @@ private fun LandscapeFullPlayerLayout(
                 label = "landscapeCoverOrLyrics"
             ) { lyricsVisible ->
                 if (lyricsVisible) {
+                    val lyricsCardShape = RoundedCornerShape(24.dp)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .qwstursGlassSurface(
-                                shape = RoundedCornerShape(24.dp),
-                                elevated = true,
-                                accentTint = ambientColor
+                            .clip(lyricsCardShape)
+                            .background(
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        artworkPalette.surfaceTint.copy(alpha = if (useCoverColor) 0.34f else 0.22f),
+                                        baseObsidian.copy(alpha = 0.56f)
+                                    )
+                                ),
+                                shape = lyricsCardShape
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = ambientColor.copy(alpha = 0.24f),
+                                shape = lyricsCardShape
                             )
                             .padding(horizontal = 14.dp, vertical = 10.dp)
                     ) {
@@ -2990,16 +3057,25 @@ private fun LandscapeFullPlayerLayout(
                 }
 
                 // Seekbar
-                WaveformSeekBar(
-                    trackId = track.id,
-                    positionMsFlow = positionMsFlow,
-                    durationMs = playback.durationMs,
-                    onSeekTo = onSeekTo,
-                    playedColor = if (useCoverColor) MaterialTheme.colorScheme.primary else Color.White,
-                    unplayedColor = Color.White.copy(alpha = 0.25f),
-                    barCount = 48,
-                    waveformHeight = 38.dp
-                )
+                if (playerStyle == PlayerStyle.IMMERSIVE_WAVEFORM || playerStyle == PlayerStyle.LIQUID_GLASS) {
+                    WaveformSeekBar(
+                        trackId = track.id,
+                        positionMsFlow = positionMsFlow,
+                        durationMs = playback.durationMs,
+                        onSeekTo = onSeekTo,
+                        playedColor = if (useCoverColor) MaterialTheme.colorScheme.primary else Color.White,
+                        unplayedColor = Color.White.copy(alpha = 0.25f),
+                        barCount = 48,
+                        waveformHeight = 38.dp
+                    )
+                } else {
+                    PlaybackTimelineSection(
+                        trackId = track.id,
+                        positionMsFlow = positionMsFlow,
+                        durationMs = playback.durationMs,
+                        onSeekTo = onSeekTo
+                    )
+                }
 
                 // Transport Controls Row: Shuffle · Prev · Play/Pause · Stop · Next · Repeat
                 Row(

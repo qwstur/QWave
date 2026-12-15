@@ -553,6 +553,7 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
   }
 
   clearPlaybackWatchdog();
+  seekingActive = false;
   const attemptId = ++state.playAttemptId;
   state.lastProgressMs = 0;
 
@@ -833,11 +834,18 @@ function syncVideoCanvasElement() {
   const vid = document.getElementById('fs-video-canvas');
   const fsEl = document.getElementById('fullscreen-player');
   if (!vid || !fsEl) return;
+  if (!vid.dataset.readyBound) {
+    vid.dataset.readyBound = '1';
+    for (const ev of ['loadeddata', 'canplay', 'playing', 'emptied', 'error']) {
+      vid.addEventListener(ev, () => syncVideoCanvasElement());
+    }
+  }
   const lyricsCol = document.getElementById('fs-lyrics-col');
   const lyricsOpen = lyricsCol && !lyricsCol.classList.contains('is-collapsed');
   const enabled = state.fullscreenOpen && !state.settings.ecoModeEnabled && state.settings.videoCanvasMode !== 'OFF'
     && !!state.videoCanvasUrl && (lyricsOpen || state.showAutoClip);
-  fsEl.classList.toggle('has-video-canvas', enabled);
+  const frameReady = enabled && vid.readyState >= 2 && vid.videoWidth > 0;
+  fsEl.classList.toggle('has-video-canvas', frameReady);
   if (!enabled) {
     if (!vid.paused) vid.pause();
     return;
@@ -1471,7 +1479,7 @@ function onSearchInput(val, { fromGlobal = false } = {}) {
     if (state.view === 'search') patchSearchResultsOnly();
     renderGlobalSearchPopover();
     window.qwsturs.searchOnlineProgressive(val, seq);
-  }, 220);
+  }, 140);
 }
 
 function patchSearchResultsOnly() {

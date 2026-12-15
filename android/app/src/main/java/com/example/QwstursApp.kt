@@ -79,10 +79,13 @@ class QwstursApp : Application(), ImageLoaderFactory {
     private var activeYoutubeBypassEnabled: Boolean = true
 
     private val dohCache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
+    private val dohNegativeUntil = ConcurrentHashMap<String, Long>()
     private val dohClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3, TimeUnit.SECONDS)
+            .connectTimeout(900, TimeUnit.MILLISECONDS)
+            .readTimeout(1100, TimeUnit.MILLISECONDS)
+            .callTimeout(1400, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
             .build()
     }
 
@@ -97,35 +100,40 @@ class QwstursApp : Application(), ImageLoaderFactory {
                 dohCache[lower]?.let { (ts, cached) ->
                     if (now - ts < 15 * 60_000L && cached.isNotEmpty()) return cached
                 }
-                val endpoints = listOf(
-                    "https://1.1.1.1/dns-query?name=$lower&type=A",
-                    "https://dns.google/resolve?name=$lower&type=A"
-                )
-                for (endpoint in endpoints) {
-                    val resolved = runCatching {
-                        val req = Request.Builder()
-                            .url(endpoint)
-                            .header("Accept", "application/dns-json")
-                            .build()
-                        dohClient.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) return@use emptyList<InetAddress>()
-                            val body = resp.body?.string().orEmpty()
-                            val answers = JSONObject(body).optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
-                            buildList {
-                                for (i in 0 until answers.length()) {
-                                    val obj = answers.optJSONObject(i) ?: continue
-                                    if (obj.optInt("type") == 1) {
-                                        val ip = obj.optString("data")
-                                        if (ip.isNotBlank()) add(InetAddress.getByName(ip))
+                val negUntil = dohNegativeUntil[lower] ?: 0L
+                if (now >= negUntil) {
+                    val endpoints = listOf(
+                        "https://1.1.1.1/dns-query?name=$lower&type=A",
+                        "https://dns.google/resolve?name=$lower&type=A"
+                    )
+                    for (endpoint in endpoints) {
+                        val resolved = runCatching {
+                            val req = Request.Builder()
+                                .url(endpoint)
+                                .header("Accept", "application/dns-json")
+                                .build()
+                            dohClient.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) return@use emptyList<InetAddress>()
+                                val body = resp.body?.string().orEmpty()
+                                val answers = JSONObject(body).optJSONArray("Answer") ?: return@use emptyList<InetAddress>()
+                                buildList {
+                                    for (i in 0 until answers.length()) {
+                                        val obj = answers.optJSONObject(i) ?: continue
+                                        if (obj.optInt("type") == 1) {
+                                            val ip = obj.optString("data")
+                                            if (ip.isNotBlank()) add(InetAddress.getByName(ip))
+                                        }
                                     }
                                 }
                             }
+                        }.getOrNull().orEmpty()
+                        if (resolved.isNotEmpty()) {
+                            dohCache[lower] = now to resolved
+                            dohNegativeUntil.remove(lower)
+                            return resolved
                         }
-                    }.getOrNull().orEmpty()
-                    if (resolved.isNotEmpty()) {
-                        dohCache[lower] = now to resolved
-                        return resolved
                     }
+                    dohNegativeUntil[lower] = now + 120_000L
                 }
             }
             return Dns.SYSTEM.lookup(hostname)

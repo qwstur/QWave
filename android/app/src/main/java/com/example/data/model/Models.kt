@@ -186,6 +186,7 @@ data class ResolvedStream(
     val audioUrl: String,
     val videoCanvasUrl: String? = null,
     val videoCanvasUserAgent: String? = null,
+    val audioUserAgent: String? = null,
     val source: StreamSource,
     val youtubeVideoId: String? = null,
     val mimeType: String? = null

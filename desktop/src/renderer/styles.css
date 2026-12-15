@@ -37,6 +37,7 @@
 
 :root {
   --bg-base: #090C11;
+  --bg-surface-base: #12161F;
   --bg-surface: rgba(18, 22, 31, 0.74);
   --bg-elevated: rgba(26, 32, 44, 0.86);
   --bg-card-hover: rgba(34, 42, 58, 0.92);
@@ -85,6 +86,7 @@ body[data-theme="GRAPHITE_TEAL"]    { --bg-base: #0E1214; --accent: #4FD1C5; --a
 
 /* 4 Surface Styles */
 body[data-surface="LIQUID_GLASS"] {
+  --bg-surface-base: #141A26;
   --bg-surface: rgba(20, 26, 38, 0.46);
   --bg-elevated: rgba(30, 40, 58, 0.58);
   --bg-card-hover: rgba(42, 54, 78, 0.68);
@@ -94,6 +96,7 @@ body[data-surface="LIQUID_GLASS"] {
   --glass-blur: 26px;
 }
 body[data-surface="GRAPHITE"] {
+  --bg-surface-base: #141821;
   --bg-surface: #141821;
   --bg-elevated: #1C212D;
   --bg-card-hover: #242B3A;
@@ -101,6 +104,7 @@ body[data-surface="GRAPHITE"] {
 }
 body[data-surface="AMOLED"] {
   --bg-base: #000000;
+  --bg-surface-base: #090A0D;
   --bg-surface: #090A0D;
   --bg-elevated: #111318;
   --bg-card-hover: #191C23;
@@ -109,6 +113,7 @@ body[data-surface="AMOLED"] {
 /* Dolphy ColorUI / Material Volumetric Theme */
 body[data-surface="DOLPHY_COLOR_UI"] {
   --bg-base: #100F13;
+  --bg-surface-base: #1E1E28;
   --bg-surface: linear-gradient(155deg, rgba(40, 40, 52, 0.90), rgba(22, 22, 29, 0.95));
   --bg-elevated: linear-gradient(155deg, rgba(52, 52, 68, 0.94), rgba(30, 30, 40, 0.97));
   --bg-card-hover: rgba(66, 66, 86, 0.96);
@@ -1716,16 +1721,16 @@ body.cover-everywhere .main-content {
     radial-gradient(520px circle at 88% 82%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 65%);
 }
 body.cover-everywhere .sidebar {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 16%, var(--bg-surface)) 0%, var(--bg-surface) 100%);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, var(--bg-surface-base, #111319)) 0%, var(--bg-surface-base, #111319) 100%);
   border-right-color: color-mix(in srgb, var(--accent) 30%, var(--hairline));
 }
 body.cover-everywhere .glass-card {
-  border-color: color-mix(in srgb, var(--accent) 24%, var(--hairline));
-  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 10%, var(--bg-surface)), var(--bg-surface));
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--hairline));
+  background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 13%, var(--bg-surface-base, #111319)), var(--bg-surface-base, #111319));
 }
 body.cover-everywhere .player-bar {
   border-top-color: color-mix(in srgb, var(--accent) 42%, var(--hairline));
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 24%, var(--bg-surface)) 0%, var(--bg-surface) 100%);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 24%, var(--bg-surface-base, #111319)) 0%, var(--bg-surface-base, #111319) 100%);
 }
 @media (hover: hover) {
   .lrc-line:hover { color: rgba(242, 245, 250, 0.90); opacity: 0.95; background: rgba(255, 255, 255, 0.05); }
@@ -1916,14 +1921,14 @@ body:not(.has-track) .player-bar {
   filter: blur(56px) saturate(1.55) brightness(0.52);
 }
 .fullscreen-player[data-player-style="CLASSIC"] .fs-bg-art {
-  filter: blur(68px) saturate(1.4) brightness(0.46);
+  filter: blur(60px) saturate(1.5) brightness(0.62);
 }
 .fs-scrim {
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(640px circle at 30% 42%, transparent 0%, rgba(6, 8, 12, 0.35) 70%),
-    linear-gradient(180deg, rgba(6, 8, 12, 0.28) 0%, rgba(6, 8, 12, 0.52) 55%, rgba(6, 8, 12, 0.88) 100%);
+    radial-gradient(640px circle at 30% 42%, transparent 0%, rgba(6, 8, 12, 0.28) 70%),
+    linear-gradient(180deg, rgba(6, 8, 12, 0.22) 0%, rgba(6, 8, 12, 0.44) 55%, rgba(6, 8, 12, 0.80) 100%);
 }
 .fs-topbar {
   position: relative;

@@ -82,10 +82,15 @@ class QwstursPlaybackService : MediaSessionService() {
             }
         }.getOrDefault(httpDataSourceFactory)
 
+        val progressiveCacheFactory: DataSource.Factory? = app?.let {
+            GrowingCacheDataSource.Factory(it.repository)
+        }
+
         val routingDataSourceFactory = DataSource.Factory {
             SchemeRoutingDataSource(
                 localSource = localDataSourceFactory.createDataSource(),
-                networkSource = networkDataSourceFactory.createDataSource()
+                networkSource = networkDataSourceFactory.createDataSource(),
+                progressiveCacheSource = progressiveCacheFactory?.createDataSource()
             )
         }
 
@@ -272,7 +277,8 @@ class QwstursPlaybackService : MediaSessionService() {
     @OptIn(UnstableApi::class)
     private class SchemeRoutingDataSource(
         private val localSource: DataSource,
-        private val networkSource: DataSource
+        private val networkSource: DataSource,
+        private val progressiveCacheSource: DataSource? = null
     ) : DataSource {
 
         private var activeSource: DataSource? = null
@@ -282,11 +288,16 @@ class QwstursPlaybackService : MediaSessionService() {
             transferListeners.add(transferListener)
             localSource.addTransferListener(transferListener)
             networkSource.addTransferListener(transferListener)
+            progressiveCacheSource?.addTransferListener(transferListener)
         }
 
         override fun open(dataSpec: DataSpec): Long {
             val scheme = dataSpec.uri.scheme?.lowercase()
-            val chosen = if (scheme == "http" || scheme == "https") networkSource else localSource
+            val chosen = when {
+                scheme == "qwsturs-cache" && progressiveCacheSource != null -> progressiveCacheSource
+                scheme == "http" || scheme == "https" -> networkSource
+                else -> localSource
+            }
             activeSource = chosen
             return chosen.open(dataSpec)
         }

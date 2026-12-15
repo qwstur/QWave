@@ -19,9 +19,6 @@ const {
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const http = require('http');
-const https = require('https');
-const tls = require('tls');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 
@@ -30,69 +27,9 @@ const { StreamingEngine, guessMimeFromPath, WEB_UA } = require('./streamingEngin
 const { LyricsEngine } = require('./lyricsEngine');
 const { PlaylistImporter } = require('./playlistImporter');
 const { scanLocalFolders } = require('./localScanner');
-const { appFetch, applyProxySettings } = require('./netClient');
+const { appFetch, applyProxySettings, fetchViaHttpProxy } = require('./netClient');
 const { youtubeBypassProxy } = require('./youtubeBypass');
 const { DiscordRpcClient } = require('./discordRpc');
-
-function fetchViaHttpProxy(targetUrl, proxyUrl, headers = {}) {
-  return new Promise((resolve, reject) => {
-    let target;
-    let proxy;
-    try {
-      target = new URL(targetUrl);
-      proxy = new URL(proxyUrl);
-    } catch (e) {
-      return reject(e);
-    }
-    const targetPort = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
-    const proxyPort = Number(proxy.port) || 8080;
-    const connectReq = http.request({
-      host: proxy.hostname,
-      port: proxyPort,
-      method: 'CONNECT',
-      path: `${target.hostname}:${targetPort}`
-    });
-    connectReq.setTimeout(10000, () => connectReq.destroy(new Error('Proxy connect timeout')));
-    connectReq.on('error', reject);
-    connectReq.on('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        return reject(new Error(`Proxy CONNECT ${res.statusCode}`));
-      }
-      const isHttps = target.protocol === 'https:';
-      const transport = isHttps ? https : http;
-      const req = transport.request({
-        host: target.hostname,
-        port: targetPort,
-        path: `${target.pathname}${target.search}`,
-        method: 'GET',
-        headers,
-        agent: false,
-        createConnection: () => isHttps ? tls.connect({ socket, servername: target.hostname }) : socket
-      }, (upRes) => {
-        if (upRes.statusCode >= 300 && upRes.statusCode < 400 && upRes.headers.location) {
-          upRes.resume();
-          const nextUrl = new URL(upRes.headers.location, target).toString();
-          return fetchViaHttpProxy(nextUrl, proxyUrl, headers).then(resolve, reject);
-        }
-        const hdrs = new Headers();
-        for (const [k, v] of Object.entries(upRes.headers || {})) {
-          if (v !== undefined) hdrs.set(k, Array.isArray(v) ? v.join(', ') : String(v));
-        }
-        resolve({
-          ok: upRes.statusCode >= 200 && upRes.statusCode < 400,
-          status: upRes.statusCode || 502,
-          headers: hdrs,
-          body: Readable.toWeb(upRes)
-        });
-      });
-      req.setTimeout(15000, () => req.destroy(new Error('Upstream timeout')));
-      req.on('error', reject);
-      req.end();
-    });
-    connectReq.end();
-  });
-}
 
 const discordRpc = new DiscordRpcClient();
 
@@ -350,6 +287,89 @@ function registerMediaProtocol() {
             'Access-Control-Allow-Origin': '*'
           }
         });
+      }
+
+      if (parsed.hostname === 'cache') {
+        const key = parsed.searchParams.get('key');
+        const sess = streaming.getActiveCacheSession(key);
+        if (!sess) {
+          return new Response('Cache session expired', { status: 404 });
+        }
+        const total = sess.expectedLen > 0 ? sess.expectedLen : (sess.isFinished ? sess.bytesWritten : 0);
+        const rangeHeader = request.headers.get('range');
+        let start = 0;
+        let end = total > 0 ? total - 1 : -1;
+        let isPartial = false;
+        if (rangeHeader) {
+          const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+          if (m) {
+            start = parseInt(m[1], 10) || 0;
+            if (m[2]) end = total > 0 ? Math.min(parseInt(m[2], 10), total - 1) : parseInt(m[2], 10);
+            isPartial = true;
+          }
+        }
+        let cursor = start;
+        let closed = false;
+        const bodyStream = new ReadableStream({
+          async pull(controller) {
+            const deadline = Date.now() + 12_000;
+            while (!closed) {
+              if (sess.error && !sess.outPath) {
+                closed = true;
+                controller.error(new Error(sess.error));
+                return;
+              }
+              const availEnd = sess.bytesWritten;
+              const targetFile = sess.outPath && fs.existsSync(sess.outPath) ? sess.outPath : sess.partPath;
+              const maxEnd = end >= 0 ? Math.min(availEnd - 1, end) : availEnd - 1;
+              if (maxEnd >= cursor && fs.existsSync(targetFile)) {
+                const toRead = Math.min(64 * 1024, maxEnd - cursor + 1);
+                const fd = fs.openSync(targetFile, 'r');
+                try {
+                  const buf = Buffer.allocUnsafe(toRead);
+                  const bytesRead = fs.readSync(fd, buf, 0, toRead, cursor);
+                  if (bytesRead > 0) {
+                    cursor += bytesRead;
+                    controller.enqueue(buf.subarray(0, bytesRead));
+                    if (end >= 0 && cursor > end) {
+                      closed = true;
+                      controller.close();
+                    }
+                    return;
+                  }
+                } finally {
+                  fs.closeSync(fd);
+                }
+              }
+              if (sess.isFinished && cursor >= sess.bytesWritten) {
+                closed = true;
+                controller.close();
+                return;
+              }
+              if (Date.now() > deadline) {
+                closed = true;
+                controller.error(new Error('Cache stream read timeout'));
+                return;
+              }
+              await new Promise(r => setTimeout(r, 25));
+            }
+          },
+          cancel() {
+            closed = true;
+          }
+        });
+        const hdrs = {
+          'Content-Type': sess.mimeType || 'audio/mpeg',
+          'Accept-Ranges': 'bytes',
+          'Access-Control-Allow-Origin': '*'
+        };
+        if (isPartial && total > 0 && end >= start) {
+          hdrs['Content-Length'] = String(end - start + 1);
+          hdrs['Content-Range'] = `bytes ${start}-${end}/${total}`;
+          return new Response(bodyStream, { status: 206, headers: hdrs });
+        }
+        if (total > 0) hdrs['Content-Length'] = String(total);
+        return new Response(bodyStream, { status: 200, headers: hdrs });
       }
 
       if (parsed.hostname === 'proxy') {
@@ -696,10 +716,29 @@ async function downloadTrackOffline(track) {
       ? lyricsEngine.getLyricsForTrack(track, !!cachedLyrics).catch(() => null)
       : Promise.resolve(cachedLyrics);
 
-    const resolved = await streaming.resolveStreamForTrack(track);
-    if (resolved.isLocal && resolved.localFilePath) {
+    const resolved = await streaming.resolveStreamForTrack(track, { waitForComplete: true });
+    if (resolved.isLocal && resolved.localFilePath && fs.existsSync(resolved.localFilePath)) {
+      if (!resolved.isTempCache) {
+        await Promise.race([lyricsPromise, new Promise(r => setTimeout(r, 5500))]);
+        return store.annotateTrackWithOfflineState(track);
+      }
+      const ext = path.extname(resolved.localFilePath).replace('.', '') || 'mp3';
+      const safeId = track.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const outPath = path.join(store.getTracksDir(), `${safeId}.${ext}`);
+      fs.copyFileSync(resolved.localFilePath, outPath);
+      const sizeBytes = fs.statSync(outPath).size;
+      const saved = store.upsertTrack({
+        ...track,
+        localFilePath: outPath,
+        fileSizeBytes: sizeBytes,
+        downloadedAt: Date.now()
+      });
       await Promise.race([lyricsPromise, new Promise(r => setTimeout(r, 5500))]);
-      return store.annotateTrackWithOfflineState(track);
+      sendToRenderer('download:progress', { trackId: track.id, progress: 1, isDownloading: false, done: true, batch: playlistDownloadState.active, localFilePath: outPath });
+      if (!playlistDownloadState.active) {
+        sendToRenderer('library:changed', { reason: 'download', track: saved });
+      }
+      return saved;
     }
 
     const fetchAudioResp = async () => {
@@ -993,22 +1032,18 @@ function registerIpcHandlers() {
 
   ipcMain.handle('stream:prefetch', async (_e, tracks) => {
     const settings = store.getSettings();
-    const targets = (tracks || []).slice(0, 2);
-    for (const t of targets) {
-      // Prefetch lyrics in background for instant lyrics opening
-      lyricsEngine.getLyricsForTrack(t).catch(() => {});
-      if (store.findLocalFileForTrack(t)) continue;
-      if (settings.offlineModeOnly) continue;
-      try {
-        const resolved = await streaming.resolveStreamForTrack(t);
-        // Warm first ~256 KB of next track when not in Eco-Mode
-        if (!settings.ecoModeEnabled && resolved && !resolved.isLocal && resolved.audioUrl) {
-          appFetch(resolved.audioUrl, {
-            headers: { 'User-Agent': WEB_UA, Range: 'bytes=0-262143', ...(resolved.headers || {}) }
-          }).catch(() => {});
-        }
-      } catch (_) {}
-    }
+    const targets = (tracks || []).slice(0, 3);
+    await Promise.allSettled(
+      targets.map(async (t) => {
+        if (!t || !t.id) return;
+        lyricsEngine.getLyricsForTrack(t).catch(() => {});
+        if (store.findLocalFileForTrack(t) || settings.offlineModeOnly) return;
+        await streaming.resolveStreamForTrack(t, {
+          resolveOnly: !!settings.ecoModeEnabled,
+          waitForComplete: !settings.ecoModeEnabled
+        }).catch(() => {});
+      })
+    );
     return true;
   });
 

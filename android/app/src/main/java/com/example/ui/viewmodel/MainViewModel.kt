@@ -320,7 +320,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun observeSearchQueries() {
         viewModelScope.launch {
             searchQueryFlow
-                .debounce(240L)
+                .debounce(140L)
                 .distinctUntilChanged()
                 .collect { query ->
                     performSearch(query)

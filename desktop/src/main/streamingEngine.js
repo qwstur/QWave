@@ -4,10 +4,17 @@ const dns = require('dns');
 try { dns.setDefaultResultOrder('ipv4first'); } catch (_) {}
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { execFile } = require('child_process');
-const { appFetch, detectAutoProxyUrl } = require('./netClient');
+const { appFetch, detectAutoProxyUrl, fetchViaHttpProxy } = require('./netClient');
 const { youtubeBypassProxy } = require('./youtubeBypass');
 const { YtInnerTubeClient } = require('./ytInnerTube');
+
+const STREAM_CACHE_MAX_BYTES = 500 * 1024 * 1024;
+const STREAM_CACHE_TRIM_TARGET_BYTES = 400 * 1024 * 1024;
+const MAX_CACHEABLE_TRACK_BYTES = 25 * 1024 * 1024;
+const MIN_LONG_TRACK_BYTES = 650 * 1024;
 
 const YANDEX_BASE = 'https://api.music.yandex.net';
 const YANDEX_CLIENT_HEADER = 'YandexMusicAndroid/24023621';
@@ -45,9 +52,13 @@ class StreamingEngine {
     this.resolvedCache = new Map();   // trackId -> { audioUrl, source, mimeType, headers, ts }
     this.sourceCooldownUntil = new Map(); // sourceKey -> epochMs (90s cooldown on failures)
     this.inFlightResolves = new Map(); // trackId -> Promise
+    this.inFlightDownloads = new Map(); // trackId|exclude -> Promise
+    this.activeCacheSessions = new Map(); // sessionKey -> session
+    this.searchCache = new Map(); // lowercaseQuery -> { ts, tracks }
     this.innerTube = new YtInnerTubeClient((u, o, ms) => this.fetchWithTimeout(u, o, ms), scoreCandidate);
     this.scClientId = null;
     this.scClientIdTs = 0;
+    this.scClientIdNegUntil = 0;
   }
 
   getYandexOAuthUrl() {
@@ -83,9 +94,315 @@ class StreamingEngine {
     return null;
   }
 
+  _trackHash(trackId) {
+    return crypto.createHash('sha256').update(String(trackId || '')).digest('hex').slice(0, 24);
+  }
+
+  _deleteCachedStreamFiles(trackId) {
+    const dir = this.store.getStreamCacheDir?.();
+    if (!dir || !fs.existsSync(dir)) return;
+    const prefix = `${this._trackHash(trackId)}__`;
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (name.startsWith(prefix)) {
+          try { fs.unlinkSync(path.join(dir, name)); } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
+  _findCompleteCachedFile(track) {
+    const dir = this.store.getStreamCacheDir?.();
+    if (!dir || !fs.existsSync(dir)) return null;
+    const prefix = `${this._trackHash(track.id)}__`;
+    const minBytes = Number(track.durationMs || 0) >= 75_000 ? MIN_LONG_TRACK_BYTES : 16_384;
+    let matches = [];
+    try {
+      matches = fs.readdirSync(dir).filter(n => n.startsWith(prefix) && !n.endsWith('.part'));
+    } catch (_) {
+      return null;
+    }
+    for (const name of matches) {
+      const fullPath = path.join(dir, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile() || st.size < minBytes) {
+          try { fs.unlinkSync(fullPath); } catch (_) {}
+          continue;
+        }
+        try {
+          const now = new Date();
+          fs.utimesSync(fullPath, now, now);
+        } catch (_) {}
+        const base = name.slice(0, name.lastIndexOf('.'));
+        const source = base.includes('__') ? base.slice(base.indexOf('__') + 2) : 'ONLINE';
+        const sourceLabels = {
+          YANDEX_DIRECT: 'Яндекс Музыка',
+          HITMO: 'Hitmo MP3',
+          SAAVN: 'JioSaavn',
+          INNERTUBE: 'YouTube Music',
+          YTDLP: 'YouTube',
+          SOUNDCLOUD: 'SoundCloud',
+          INVIDIOUS: 'Invidious',
+          PIPED: 'Piped'
+        };
+        return {
+          isLocal: true,
+          isTempCache: true,
+          localFilePath: fullPath,
+          audioUrl: `qwsturs-media://local?path=${encodeURIComponent(fullPath)}`,
+          source,
+          sourceLabel: sourceLabels[source] || source || 'Кэш',
+          mimeType: guessMimeFromPath(fullPath),
+          youtubeVideoId: track.youtubeVideoId || null
+        };
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  _pruneStreamCacheIfNeeded() {
+    const dir = this.store.getStreamCacheDir?.();
+    if (!dir || !fs.existsSync(dir)) return;
+    try {
+      const nowMs = Date.now();
+      const entries = [];
+      let totalBytes = 0;
+      for (const name of fs.readdirSync(dir)) {
+        const full = path.join(dir, name);
+        let st;
+        try { st = fs.statSync(full); } catch (_) { continue; }
+        if (!st.isFile()) continue;
+        if (name.endsWith('.part')) {
+          if (nowMs - st.mtimeMs > 5 * 60_000) {
+            try { fs.unlinkSync(full); } catch (_) {}
+          }
+          continue;
+        }
+        totalBytes += st.size;
+        entries.push({ full, size: st.size, mtimeMs: st.mtimeMs });
+      }
+      if (totalBytes <= STREAM_CACHE_MAX_BYTES) return;
+      entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      for (const item of entries) {
+        if (totalBytes <= STREAM_CACHE_TRIM_TARGET_BYTES) break;
+        try {
+          fs.unlinkSync(item.full);
+          totalBytes -= item.size;
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  async _fetchAudioStreamResponse(candidate) {
+    const hdrs = { 'User-Agent': WEB_UA, ...(candidate.headers || {}) };
+    if (candidate.usedProxyUrl) {
+      try {
+        const pResp = await fetchViaHttpProxy(candidate.audioUrl, candidate.usedProxyUrl, hdrs);
+        if (pResp && pResp.ok && pResp.body) return pResp;
+      } catch (_) {}
+    }
+    let resp = null;
+    try {
+      resp = await appFetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow' });
+    } catch (_) {
+      resp = null;
+    }
+    if (!resp || (!resp.ok && resp.status >= 400)) {
+      try {
+        resp = await globalThis.fetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow' });
+      } catch (_) {
+        resp = null;
+      }
+    }
+    if ((!resp || (!resp.ok && resp.status >= 400)) && (candidate.source === 'INNERTUBE' || candidate.source === 'YTDLP')) {
+      try {
+        const bpUrl = await youtubeBypassProxy.ensureStarted();
+        if (bpUrl) {
+          resp = await fetchViaHttpProxy(candidate.audioUrl, bpUrl, hdrs);
+        }
+      } catch (_) {}
+    }
+    return resp;
+  }
+
+  getActiveCacheSession(key) {
+    return this.activeCacheSessions.get(key) || null;
+  }
+
+  async _downloadCandidateToStreamCache(track, candidate, { waitForComplete = true } = {}) {
+    const dir = this.store.getStreamCacheDir?.();
+    if (!dir) return { failed: true, reason: 'Missing stream cache directory' };
+    fs.mkdirSync(dir, { recursive: true });
+
+    const resp = await this._fetchAudioStreamResponse(candidate);
+    if (!resp || !resp.ok || !resp.body) {
+      return { failed: true, reason: `HTTP ${resp?.status || 'network'}` };
+    }
+    const contentType = (resp.headers.get('content-type') || candidate.mimeType || '').toLowerCase();
+    if (contentType.includes('text/html') || contentType.includes('mpegurl')) {
+      try { resp.body?.cancel?.(); } catch (_) {}
+      return { failed: true, reason: `Unsupported content type: ${contentType}` };
+    }
+    const expectedLen = Number(resp.headers.get('content-length')) || 0;
+    if (expectedLen > MAX_CACHEABLE_TRACK_BYTES) {
+      try { resp.body?.cancel?.(); } catch (_) {}
+      return { tooLarge: true };
+    }
+    const minBytes = Number(track.durationMs || 0) >= 75_000 ? MIN_LONG_TRACK_BYTES : 16_384;
+    if (expectedLen > 0 && expectedLen < minBytes) {
+      try { resp.body?.cancel?.(); } catch (_) {}
+      return { failed: true, reason: `Incomplete or 30s preview (${expectedLen} bytes)` };
+    }
+
+    const ext = contentType.includes('webm') ? 'webm'
+      : contentType.includes('mp4') || contentType.includes('aac') || candidate.audioUrl.includes('.m4a') ? 'm4a'
+      : contentType.includes('ogg') ? 'ogg'
+      : contentType.includes('flac') ? 'flac'
+      : 'mp3';
+    const hash = this._trackHash(track.id);
+    const sourceTag = String(candidate.source || 'ONLINE').replace(/[^a-zA-Z0-9_]/g, '_');
+    const sessionKey = `${hash}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const partPath = path.join(dir, `${hash}__${sourceTag}_${Date.now()}.part`);
+    const outPath = path.join(dir, `${hash}__${sourceTag}.${ext}`);
+    const mimeType = guessMimeFromPath(outPath);
+
+    const session = {
+      key: sessionKey,
+      partPath,
+      outPath: null,
+      mimeType,
+      bytesWritten: 0,
+      expectedLen,
+      isFinished: false,
+      error: null,
+      createdAt: Date.now()
+    };
+    this.activeCacheSessions.set(sessionKey, session);
+
+    const START_READY_BYTES = 160 * 1024;
+    let settleEarly;
+    const earlyPromise = new Promise((resolve) => { settleEarly = resolve; });
+    let earlySettled = false;
+
+    const finishTask = (async () => {
+      let writer = null;
+      let received = 0;
+      const reader = resp.body.getReader();
+      try {
+        writer = fs.createWriteStream(partPath);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.length;
+          if (received > MAX_CACHEABLE_TRACK_BYTES) {
+            try { await reader.cancel(); } catch (_) {}
+            try { writer.destroy(); } catch (_) {}
+            try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
+            session.error = 'TooLarge';
+            session.isFinished = true;
+            if (!earlySettled) {
+              earlySettled = true;
+              settleEarly({ tooLarge: true });
+            }
+            return { tooLarge: true };
+          }
+          if (!writer.write(Buffer.from(value))) {
+            await new Promise(res => writer.once('drain', res));
+          }
+          session.bytesWritten = received;
+          if (!waitForComplete && !earlySettled && received >= START_READY_BYTES) {
+            earlySettled = true;
+            settleEarly({
+              cached: {
+                isLocal: true,
+                isTempCache: true,
+                localFilePath: outPath,
+                audioUrl: `qwsturs-media://cache?key=${encodeURIComponent(sessionKey)}`,
+                source: candidate.source,
+                sourceLabel: candidate.sourceLabel,
+                mimeType,
+                youtubeVideoId: candidate.youtubeVideoId || track.youtubeVideoId || null
+              }
+            });
+          }
+        }
+        await new Promise((res, rej) => {
+          writer.end(() => res());
+          writer.on('error', rej);
+        });
+      } catch (err) {
+        try { writer?.destroy?.(); } catch (_) {}
+        try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
+        session.error = err.message || 'Download aborted';
+        session.isFinished = true;
+        if (!earlySettled) {
+          earlySettled = true;
+          settleEarly({ failed: true, reason: session.error });
+        }
+        return { failed: true, reason: session.error };
+      }
+
+      if (expectedLen > 0 && received < expectedLen) {
+        try { fs.unlinkSync(partPath); } catch (_) {}
+        session.error = `Truncated download (${received}/${expectedLen})`;
+        session.isFinished = true;
+        if (!earlySettled) {
+          earlySettled = true;
+          settleEarly({ failed: true, reason: session.error });
+        }
+        return { failed: true, reason: session.error };
+      }
+      if (received < minBytes) {
+        try { fs.unlinkSync(partPath); } catch (_) {}
+        session.error = `Incomplete or 30s preview (${received} bytes)`;
+        session.isFinished = true;
+        if (!earlySettled) {
+          earlySettled = true;
+          settleEarly({ failed: true, reason: session.error });
+        }
+        return { failed: true, reason: session.error };
+      }
+
+      this._deleteCachedStreamFiles(track.id);
+      fs.renameSync(partPath, outPath);
+      session.outPath = outPath;
+      session.bytesWritten = received;
+      session.isFinished = true;
+      this._pruneStreamCacheIfNeeded();
+
+      // Prune finished sessions older than 20 minutes
+      const cutoff = Date.now() - 20 * 60_000;
+      for (const [k, s] of this.activeCacheSessions) {
+        if (s.isFinished && s.createdAt < cutoff) this.activeCacheSessions.delete(k);
+      }
+
+      const finalResult = {
+        cached: {
+          isLocal: true,
+          isTempCache: true,
+          localFilePath: outPath,
+          audioUrl: `qwsturs-media://local?path=${encodeURIComponent(outPath)}`,
+          source: candidate.source,
+          sourceLabel: candidate.sourceLabel,
+          mimeType,
+          youtubeVideoId: candidate.youtubeVideoId || track.youtubeVideoId || null
+        }
+      };
+      if (!earlySettled) {
+        earlySettled = true;
+        settleEarly(finalResult);
+      }
+      return finalResult;
+    })();
+
+    return waitForComplete ? finishTask : earlyPromise;
+  }
+
   invalidateStream(trackId) {
     this.resolvedCache.delete(trackId);
     this.preResolvedUrls.delete(trackId);
+    this._deleteCachedStreamFiles(trackId);
   }
 
   async fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
@@ -599,25 +916,41 @@ class StreamingEngine {
     if (this.scClientId && Date.now() - this.scClientIdTs < 6 * 3600_000) {
       return this.scClientId;
     }
+    if (Date.now() < (this.scClientIdNegUntil || 0)) return null;
     try {
-      const home = await this.fetchWithTimeout('https://soundcloud.com', {}, 3800);
-      if (!home.ok) return null;
+      const home = await this.fetchWithTimeout('https://soundcloud.com', {}, 2200);
+      if (!home.ok) {
+        this.scClientIdNegUntil = Date.now() + 180_000;
+        return null;
+      }
       const html = await home.text();
-      const scriptUrls = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)].map(m => m[1]);
-      for (const scriptUrl of scriptUrls.slice(-10).reverse()) {
+      const scriptUrls = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)]
+        .map(m => m[1])
+        .slice(-5)
+        .reverse();
+      if (!scriptUrls.length) {
+        this.scClientIdNegUntil = Date.now() + 180_000;
+        return null;
+      }
+      const found = await raceFirstTruthy(scriptUrls, async (scriptUrl) => {
         try {
-          const jsResp = await this.fetchWithTimeout(scriptUrl, {}, 3500);
-          if (!jsResp.ok) continue;
+          const jsResp = await this.fetchWithTimeout(scriptUrl, {}, 2000);
+          if (!jsResp.ok) return null;
           const js = await jsResp.text();
           const m = js.match(/client_id\s*:\s*"([a-zA-Z0-9_-]{20,40})"/);
-          if (m && m[1]) {
-            this.scClientId = m[1];
-            this.scClientIdTs = Date.now();
-            return this.scClientId;
-          }
-        } catch (_) {}
+          return m && m[1] ? m[1] : null;
+        } catch (_) {
+          return null;
+        }
+      });
+      if (found) {
+        this.scClientId = found;
+        this.scClientIdTs = Date.now();
+        this.scClientIdNegUntil = 0;
+        return this.scClientId;
       }
     } catch (_) {}
+    this.scClientIdNegUntil = Date.now() + 180_000;
     return null;
   }
 
@@ -999,6 +1332,39 @@ class StreamingEngine {
       return;
     }
 
+    const cacheKey = trimmed.toLowerCase();
+    const cached = this.searchCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 120_000 && cached.tracks.length > 0) {
+      const annotated = cached.tracks.map(t => this.store.annotateTrackWithOfflineState(t));
+      onUpdate({ tracks: annotated, isStillSearching: false, error: null });
+      return;
+    }
+
+    const withSearchTimeout = (promise, ms) => new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve([]);
+        }
+      }, ms);
+      Promise.resolve(promise)
+        .then(res => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(Array.isArray(res) ? res : []);
+          }
+        })
+        .catch(() => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve([]);
+          }
+        });
+    });
+
     const bucket = new Map(); // dedupeKey -> Track
     const mergeAndEmit = (tracks, isStillSearching) => {
       for (const raw of tracks) {
@@ -1014,12 +1380,14 @@ class StreamingEngine {
     };
 
     const tasks = [
-      this.searchYandex(trimmed, 14),
-      this.searchHitmo(trimmed, 12),
-      this.searchSaavn(trimmed, 8),
-      this.searchSoundCloud(trimmed, 10),
-      // Slightly delayed Piped enrichment if still sparse
-      new Promise(resolve => setTimeout(resolve, 600)).then(() => this.searchPiped(trimmed, 10))
+      withSearchTimeout(this.searchYandex(trimmed, 14), 2400),
+      withSearchTimeout(this.searchHitmo(trimmed, 12), 2400),
+      withSearchTimeout(this.innerTube.searchMusicTracks(trimmed, 15), 2400),
+      withSearchTimeout(this.searchSaavn(trimmed, 8), 2000),
+      withSearchTimeout(this.searchSoundCloud(trimmed, 10), 2000),
+      new Promise(resolve => setTimeout(resolve, 550)).then(() =>
+        bucket.size >= 4 ? [] : withSearchTimeout(this.searchPiped(trimmed, 10), 1700)
+      )
     ];
 
     let remaining = tasks.length;
@@ -1030,11 +1398,15 @@ class StreamingEngine {
           if (Array.isArray(res) && res.length > 0) {
             mergeAndEmit(res, remaining > 0);
           } else if (remaining === 0) {
-            onUpdate({
-              tracks: Array.from(bucket.values()),
-              isStillSearching: false,
-              error: bucket.size === 0 ? null : null
-            });
+            const finalTracks = Array.from(bucket.values());
+            if (finalTracks.length > 0) {
+              if (this.searchCache.size > 40) {
+                const firstKey = this.searchCache.keys().next().value;
+                this.searchCache.delete(firstKey);
+              }
+              this.searchCache.set(cacheKey, { ts: Date.now(), tracks: finalTracks });
+            }
+            onUpdate({ tracks: finalTracks, isStillSearching: false, error: null });
           }
         }).catch(() => {
           remaining--;
@@ -1080,12 +1452,16 @@ class StreamingEngine {
   // ---------------------------------------------------------------------------
   async resolveStreamForTrack(track, opts = {}) {
     const excludeSources = new Set(Array.isArray(opts?.excludeSources) ? opts.excludeSources : []);
+    const resolveOnly = !!opts?.resolveOnly;
+    const forceRefresh = !!opts?.forceRefresh;
+
     // 1. 0ms Local / Downloaded file fast-path (no network call ever!)
     if (!excludeSources.has('LOCAL_CACHE') && !excludeSources.has('LOCAL_LIBRARY')) {
       const localPath = this.store.findLocalFileForTrack(track);
       if (localPath) {
         return {
           isLocal: true,
+          isTempCache: false,
           localFilePath: localPath,
           audioUrl: `qwsturs-media://local?path=${encodeURIComponent(localPath)}`,
           source: track.isLocalLibrary ? 'LOCAL_LIBRARY' : 'LOCAL_CACHE',
@@ -1095,33 +1471,98 @@ class StreamingEngine {
       }
     }
 
+    // 2. 0ms Complete cached track fast-path in stream_tracks_cache
+    if (!forceRefresh) {
+      const cachedFile = this._findCompleteCachedFile(track);
+      if (cachedFile && !excludeSources.has(cachedFile.source)) {
+        return cachedFile;
+      }
+    } else {
+      this.invalidateStream(track.id);
+    }
+
     // Respect Offline-Only mode
     const settings = this.store.getSettings();
     if (settings.offlineModeOnly) {
       throw new Error('Включён режим «Только офлайн». Скачайте трек или отключите офлайн-режим.');
     }
 
-    // 2. 0ms In-memory cache / search pre-resolved URL hit
-    const cached = this.getCachedStream(track.id);
-    if (cached && cached.audioUrl && !excludeSources.has(cached.source)) {
-      return {
-        ...cached,
-        isLocal: false,
-        proxyUrl: `qwsturs-media://proxy?id=${encodeURIComponent(track.id)}`
-      };
+    const resolveCandidateOnly = async (excl) => {
+      const cached = !forceRefresh ? this.getCachedStream(track.id) : null;
+      if (cached && cached.audioUrl && !excl.has(cached.source)) {
+        return cached;
+      }
+      const key = `${track.id}|${[...excl].sort().join(',')}`;
+      if (this.inFlightResolves.has(key)) {
+        return this.inFlightResolves.get(key);
+      }
+      const work = this._resolveStreamRace(track, excl, settings);
+      this.inFlightResolves.set(key, work);
+      try {
+        return await work;
+      } finally {
+        this.inFlightResolves.delete(key);
+      }
+    };
+
+    const toProxyStream = (candidate) => ({
+      ...candidate,
+      isLocal: false,
+      proxyUrl: `qwsturs-media://proxy?id=${encodeURIComponent(track.id)}`
+    });
+
+    if (resolveOnly) {
+      const candidate = await resolveCandidateOnly(excludeSources);
+      return candidate?.isLocal ? candidate : toProxyStream(candidate);
     }
 
-    const inflightKey = `${track.id}|${[...excludeSources].sort().join(',')}`;
-    if (this.inFlightResolves.has(inflightKey)) {
-      return this.inFlightResolves.get(inflightKey);
+    const dlKey = `${track.id}|${[...excludeSources].sort().join(',')}`;
+    if (!forceRefresh && this.inFlightDownloads.has(dlKey)) {
+      return this.inFlightDownloads.get(dlKey);
     }
 
-    const work = this._resolveStreamRace(track, excludeSources, settings);
-    this.inFlightResolves.set(inflightKey, work);
+    const work = (async () => {
+      const workingExclude = new Set(excludeSources);
+      let lastError = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let candidate;
+        try {
+          candidate = await resolveCandidateOnly(workingExclude);
+        } catch (err) {
+          lastError = err;
+          break;
+        }
+        if (candidate?.isLocal) return candidate;
+        if (!candidate?.audioUrl) break;
+
+        if (Number(track.durationMs || 0) > 600_000) {
+          return toProxyStream(candidate);
+        }
+
+        const dlRes = await this._downloadCandidateToStreamCache(track, candidate, {
+          waitForComplete: !!opts?.waitForComplete
+        });
+        if (dlRes.cached) {
+          this.markSourceHealthy(candidate.source);
+          return dlRes.cached;
+        }
+        if (dlRes.tooLarge) {
+          return toProxyStream(candidate);
+        }
+        this.markSourceFailed(candidate.source);
+        this.resolvedCache.delete(track.id);
+        this.preResolvedUrls.delete(track.id);
+        if (candidate.source) workingExclude.add(candidate.source);
+        lastError = new Error(dlRes.reason || 'Ошибка загрузки трека');
+      }
+      throw lastError || new Error('Не удалось загрузить рабочий аудиопоток для этого трека');
+    })();
+
+    this.inFlightDownloads.set(dlKey, work);
     try {
       return await work;
     } finally {
-      this.inFlightResolves.delete(inflightKey);
+      this.inFlightDownloads.delete(dlKey);
     }
   }
 
@@ -1135,7 +1576,7 @@ class StreamingEngine {
       racers.push({
         key: 'YANDEX_DIRECT',
         run: () => preferUncensored
-          ? new Promise(r => setTimeout(() => this.resolveYandexDirect(track.yandexId, quality, track.durationMs).then(r).catch(() => r(null)), 2500))
+          ? new Promise(r => setTimeout(() => this.resolveYandexDirect(track.yandexId, quality, track.durationMs).then(r).catch(() => r(null)), 700))
           : this.resolveYandexDirect(track.yandexId, quality, track.durationMs)
       });
     }
@@ -1143,7 +1584,7 @@ class StreamingEngine {
       racers.push({
         key: 'HITMO',
         run: () => preferUncensored
-          ? new Promise(r => setTimeout(() => this.resolveHitmo(track.artist, track.title, track.durationMs).then(r).catch(() => r(null)), 1900))
+          ? new Promise(r => setTimeout(() => this.resolveHitmo(track.artist, track.title, track.durationMs).then(r).catch(() => r(null)), 250))
           : this.resolveHitmo(track.artist, track.title, track.durationMs)
       });
     }
@@ -1265,7 +1706,7 @@ class StreamingEngine {
 
   async resolveUncensoredForTrack(track) {
     if (!track || !track.title) throw new Error('Трек не выбран');
-    this.resolvedCache.delete(track.id);
+    this.invalidateStream(track.id);
     const ytAbort = new AbortController();
     const scTask = this.resolveSoundCloud(track.artist, track.title, track.durationMs).catch(() => null);
     const ytTask = this.resolveYtDlp(track.artist, track.title, track.durationMs, null, ytAbort.signal).catch(() => null);
@@ -1282,6 +1723,8 @@ class StreamingEngine {
     }
     const entry = { ...winner, ts: Date.now() };
     this.resolvedCache.set(track.id, entry);
+    const dlRes = await this._downloadCandidateToStreamCache(track, entry);
+    if (dlRes.cached) return dlRes.cached;
     return {
       ...entry,
       isLocal: false,

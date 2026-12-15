@@ -15,6 +15,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 data class YandexAccountInfo(
     val uid: String,
@@ -24,6 +25,13 @@ data class YandexAccountInfo(
 )
 
 class YandexMusicClient(private val httpClient: OkHttpClient) {
+
+    private val fastSearchHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(1800, TimeUnit.MILLISECONDS)
+        .readTimeout(2400, TimeUnit.MILLISECONDS)
+        .callTimeout(2800, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
 
     suspend fun fetchAccountStatus(token: String): Result<YandexAccountInfo> = withContext(Dispatchers.IO) {
         runCatching {
@@ -360,7 +368,7 @@ class YandexMusicClient(private val httpClient: OkHttpClient) {
                 builder.header("Authorization", "OAuth $token")
             }
 
-            httpClient.newCall(builder.build()).execute().use { response ->
+            fastSearchHttpClient.newCall(builder.build()).execute().use { response ->
                 if (!response.isSuccessful) return@runCatching emptyList()
                 val root = JSONObject(response.body?.string().orEmpty())
                 val results = root.optJSONObject("result")
@@ -584,7 +592,7 @@ class YandexMusicClient(private val httpClient: OkHttpClient) {
                 builder.header("Authorization", "OAuth $token")
             }
 
-            httpClient.newCall(builder.build()).execute().use { response ->
+            fastSearchHttpClient.newCall(builder.build()).execute().use { response ->
                 if (!response.isSuccessful) return@runCatching emptyList()
                 val root = JSONObject(response.body?.string().orEmpty())
                 val tracksArr = root.optJSONObject("result")

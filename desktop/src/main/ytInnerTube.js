@@ -4,6 +4,18 @@ const WEB_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like 
 
 const INNERTUBE_PROFILES = [
   {
+    name: 'ANDROID_VR',
+    version: '1.61.48',
+    clientId: '28',
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    clientFields: {
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      osName: 'Android',
+      osVersion: '12L'
+    }
+  },
+  {
     name: 'IOS',
     version: '20.10.4',
     clientId: '5',
@@ -137,6 +149,43 @@ class YtInnerTubeClient {
     this.verifiedIdCache.set(key, { videoId, ts: Date.now() });
   }
 
+  async searchMusicTracks(query, limit = 15) {
+    const cleanQ = String(query || '').trim();
+    if (!cleanQ) return [];
+    try {
+      const resp = await this.fetchWithTimeout('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'User-Agent': WEB_UA,
+          Origin: 'https://music.youtube.com',
+          Referer: 'https://music.youtube.com/',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          query: cleanQ,
+          params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
+          context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
+        })
+      }, 2200);
+      if (!resp.ok) return [];
+      const j = await resp.json();
+      const raw = [];
+      collectMusicItems(j, raw, limit);
+      return raw.map(it => ({
+        id: `yt_${it.videoId}`,
+        youtubeVideoId: it.videoId,
+        title: it.title,
+        artist: it.artist || 'YouTube Music',
+        album: 'YouTube Music',
+        durationMs: it.durationMs || 0,
+        coverUrl: `https://i.ytimg.com/vi/${it.videoId}/hqdefault.jpg`,
+        source: 'INNERTUBE'
+      }));
+    } catch (_) {
+      return [];
+    }
+  }
+
   async findBestVideoId(artist, title, cleanA, cleanT, durationMs) {
     const cacheKey = `${cleanA.toLowerCase()}|${cleanT.toLowerCase()}|${Math.round((Number(durationMs) || 0) / 5000)}`;
     const cached = this.getCachedVideoId(cacheKey);
@@ -204,7 +253,7 @@ class YtInnerTubeClient {
 
   async resolvePlayerStream(videoId, durationMs = 0) {
     if (!videoId) return null;
-    const tasks = INNERTUBE_PROFILES.map(async (p) => {
+    const fetchProfile = async (p) => {
       try {
         const resp = await this.fetchWithTimeout('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
           method: 'POST',
@@ -220,7 +269,7 @@ class YtInnerTubeClient {
             racyCheckOk: true,
             context: { client: { clientName: p.name, clientVersion: p.version, hl: 'ru', gl: 'RU', ...p.clientFields } }
           })
-        }, 4200);
+        }, 3200);
         if (!resp.ok) return null;
         const json = await resp.json();
         if (json?.playabilityStatus?.status !== 'OK') return null;
@@ -248,7 +297,14 @@ class YtInnerTubeClient {
       } catch (_) {
         return null;
       }
-    });
+    };
+
+    // Prioritize ANDROID_VR (no PoToken required) before fallback mobile profiles
+    const vrRes = await fetchProfile(INNERTUBE_PROFILES[0]);
+    if (vrRes?.audioUrl) return vrRes;
+
+    const tasks = INNERTUBE_PROFILES.slice(1).map(fetchProfile);
+    if (!tasks.length) return null;
 
     return new Promise((resolve) => {
       let rem = tasks.length;

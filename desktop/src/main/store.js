@@ -21,6 +21,7 @@ const DATA_DIR = IS_MAC
     : path.join(XDG_DATA, 'qwsturs-music');
 const TRACKS_DIR = path.join(DATA_DIR, 'tracks');
 const COVERS_DIR = path.join(DATA_DIR, 'covers');
+const STREAM_CACHE_DIR = path.join(DATA_DIR, 'stream_tracks_cache');
 const DB_FILE = path.join(CONFIG_DIR, 'library.json');
 const LYRICS_FILE = path.join(CONFIG_DIR, 'lyrics-cache.json');
 
@@ -120,7 +121,7 @@ class AppStore {
   }
 
   ensureDirs() {
-    for (const dir of [CONFIG_DIR, DATA_DIR, TRACKS_DIR, COVERS_DIR]) {
+    for (const dir of [CONFIG_DIR, DATA_DIR, TRACKS_DIR, COVERS_DIR, STREAM_CACHE_DIR]) {
       fs.mkdirSync(dir, { recursive: true });
     }
   }
@@ -179,6 +180,7 @@ class AppStore {
 
   getTracksDir() { return TRACKS_DIR; }
   getCoversDir() { return COVERS_DIR; }
+  getStreamCacheDir() { return STREAM_CACHE_DIR; }
 
   getSession() {
     return {
@@ -582,6 +584,11 @@ class AppStore {
         t.fileSizeBytes = 0;
       }
     }
+    try {
+      for (const f of fs.readdirSync(STREAM_CACHE_DIR)) {
+        try { fs.unlinkSync(path.join(STREAM_CACHE_DIR, f)); } catch (_) {}
+      }
+    } catch (_) {}
     this.lyricsCache = {};
     this.saveLyricsNow();
     this.saveNow();
@@ -637,6 +644,11 @@ class AppStore {
     try {
       for (const f of fs.readdirSync(COVERS_DIR)) {
         try { coversBytes += fs.statSync(path.join(COVERS_DIR, f)).size; } catch (_) {}
+      }
+    } catch (_) {}
+    try {
+      for (const f of fs.readdirSync(STREAM_CACHE_DIR)) {
+        try { coversBytes += fs.statSync(path.join(STREAM_CACHE_DIR, f)).size; } catch (_) {}
       }
     } catch (_) {}
 

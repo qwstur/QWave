@@ -53,6 +53,7 @@ import com.example.data.network.MultiSourceStreamOutcome
 import com.example.data.network.YandexMusicClient
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -79,6 +80,7 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -88,6 +90,19 @@ data class ProgressiveSearchUpdate(
     val isStillSearching: Boolean,
     val error: String? = null
 )
+
+class ProgressiveStreamSession(
+    val key: String,
+    var partFile: File,
+    val createdAtMs: Long = System.currentTimeMillis()
+) {
+    val lock: Object = Object()
+    @Volatile var completedFile: File? = null
+    @Volatile var bytesWritten: Long = 0L
+    @Volatile var expectedTotalBytes: Long = -1L
+    @Volatile var isFinished: Boolean = false
+    @Volatile var failure: Throwable? = null
+}
 
 class MusicRepository(
     private val context: Context,
@@ -114,6 +129,19 @@ class MusicRepository(
         File(context.filesDir, "tracks").apply { mkdirs() }
     }
 
+    private val streamTracksCacheDir: File by lazy {
+        File(context.cacheDir, "stream_tracks_cache").apply { mkdirs() }
+    }
+
+    private val streamDownloadClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
     private val playlistCoversDir: File by lazy {
         File(context.filesDir, "playlist_covers").apply { mkdirs() }
     }
@@ -125,7 +153,17 @@ class MusicRepository(
     )
 
     private val streamCache = LruCache<String, CachedStreamEntry>(100)
+    private val searchResultsCache = LruCache<String, Pair<Long, List<Track>>>(32)
+    private val searchTimeoutCooldownUntil = ConcurrentHashMap<String, Long>()
     private val backgroundIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightFullDownloads = ConcurrentHashMap<String, Deferred<Result<ResolvedStream>>>()
+    private val activeProgressiveSessions = ConcurrentHashMap<String, ProgressiveStreamSession>()
+    private val progressiveSessionsByKey = ConcurrentHashMap<String, ProgressiveStreamSession>()
+    private val inFlightProgressiveReady = ConcurrentHashMap<String, Deferred<Result<ResolvedStream>>>()
+    private val streamCacheCleanupLock = Any()
+
+    fun getProgressiveStreamSession(key: String): ProgressiveStreamSession? =
+        progressiveSessionsByKey[key]
 
     // Lightweight source health tracking: if a host repeatedly fails/times out, deprioritize for 90s
     private val sourceFailCounts = ConcurrentHashMap<StreamSource, Int>()
@@ -153,22 +191,79 @@ class MusicRepository(
         synchronized(streamCache) {
             streamCache.remove(trackId)
         }
+        deleteCachedStreamFilesForTrack(trackId)
+    }
+
+    private fun deleteCachedStreamFilesForTrack(trackId: String) {
+        val prefix = "${sha256Hex(trackId)}__"
+        val legacyPrefix = "${sha256Hex(trackId)}."
+        synchronized(streamCacheCleanupLock) {
+            streamTracksCacheDir.listFiles()?.forEach { file ->
+                if (file.name.startsWith(prefix) || file.name.startsWith(legacyPrefix)) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
+    private fun parseCachedAudioFileMetadata(file: File, track: Track): ResolvedStream? {
+        if (!file.exists() || file.isDirectory || file.name.endsWith(".part")) return null
+        val minBytes = if (track.durationMs >= 75_000L) MIN_LONG_TRACK_BYTES else 16_384L
+        if (file.length() < minBytes) return null
+
+        val nameWithoutExt = file.name.substringBeforeLast('.')
+        val ext = file.name.substringAfterLast('.', "").lowercase()
+        val sourceName = nameWithoutExt.substringAfter("__", "")
+        val source = runCatching { StreamSource.valueOf(sourceName) }.getOrNull() ?: StreamSource.UNKNOWN
+        val mime = when (ext) {
+            "mp3" -> "audio/mpeg"
+            "opus", "webm" -> "audio/webm"
+            "m4a", "mp4" -> "audio/mp4"
+            else -> null
+        }
+        return ResolvedStream(
+            audioUrl = file.toURI().toString(),
+            videoCanvasUrl = null,
+            source = source,
+            youtubeVideoId = track.youtubeVideoId,
+            mimeType = mime
+        )
+    }
+
+    private fun findCompleteCachedAudioStream(track: Track): ResolvedStream? {
+        val prefix = "${sha256Hex(track.id)}__"
+        val files = streamTracksCacheDir.listFiles { f ->
+            f.isFile && f.name.startsWith(prefix) && !f.name.endsWith(".part")
+        } ?: return null
+        for (file in files.sortedByDescending { it.lastModified() }) {
+            val stream = parseCachedAudioFileMetadata(file, track)
+            if (stream != null) {
+                runCatching { file.setLastModified(System.currentTimeMillis()) }
+                return stream
+            } else {
+                runCatching { file.delete() }
+            }
+        }
+        return null
     }
 
     /**
-     * Synchronous 0ms check for an already-valid local file path on the Track object itself.
+     * Synchronous 0ms check for an already-valid local file (permanent offline OR complete stream cache).
      */
     fun getInstantLocalStreamIfReady(track: Track): ResolvedStream? {
-        val path = track.localFilePath ?: return null
-        val file = File(path)
-        return if (file.exists() && file.length() > 4096L && isPathInsideTracksDir(file)) {
-            ResolvedStream(
-                audioUrl = file.toURI().toString(),
-                videoCanvasUrl = null,
-                source = StreamSource.LOCAL_CACHE,
-                youtubeVideoId = track.youtubeVideoId
-            )
-        } else null
+        val path = track.localFilePath
+        if (!path.isNullOrBlank()) {
+            val file = File(path)
+            if (file.exists() && file.length() > 4096L && isPathInsideTracksDir(file)) {
+                return ResolvedStream(
+                    audioUrl = file.toURI().toString(),
+                    videoCanvasUrl = null,
+                    source = StreamSource.LOCAL_CACHE,
+                    youtubeVideoId = track.youtubeVideoId
+                )
+            }
+        }
+        return findCompleteCachedAudioStream(track)
     }
 
     /**
@@ -292,39 +387,597 @@ class MusicRepository(
         }
     }
 
+    private fun pruneStreamTracksCacheIfNeeded() {
+        val activePartPaths = progressiveSessionsByKey.values
+            .filter { !it.isFinished }
+            .map { it.partFile.absolutePath }
+            .toHashSet()
+        val now = System.currentTimeMillis()
+        progressiveSessionsByKey.entries.removeIf { (_, s) ->
+            s.isFinished && now - s.createdAtMs > 20L * 60_000L
+        }
+        synchronized(streamCacheCleanupLock) {
+            val allFiles = streamTracksCacheDir.listFiles()?.toList().orEmpty()
+            // Remove stale unfinished .part files older than 5 minutes (skipping active sessions)
+            allFiles.filter {
+                it.name.endsWith(".part") &&
+                    it.absolutePath !in activePartPaths &&
+                    now - it.lastModified() > 5L * 60_000L
+            }.forEach { runCatching { it.delete() } }
+
+            val cachedFiles = allFiles.filter { it.isFile && !it.name.endsWith(".part") }
+            var totalBytes = cachedFiles.sumOf { it.length() }
+            if (totalBytes <= STREAM_TRACKS_CACHE_MAX_BYTES) return
+
+            for (oldest in cachedFiles.sortedBy { it.lastModified() }) {
+                if (totalBytes <= STREAM_TRACKS_CACHE_TRIM_TARGET_BYTES) break
+                val len = oldest.length()
+                if (runCatching { oldest.delete() }.getOrDefault(false)) {
+                    totalBytes -= len
+                }
+            }
+        }
+    }
+
+    private fun downloadCandidateToCacheFile(
+        track: Track,
+        stream: ResolvedStream
+    ): CacheDownloadOutcome {
+        val ext = when {
+            stream.mimeType?.contains("webm") == true || stream.audioUrl.contains(".webm", ignoreCase = true) -> "webm"
+            stream.mimeType?.contains("mpeg") == true || stream.audioUrl.contains(".mp3", ignoreCase = true) -> "mp3"
+            else -> "m4a"
+        }
+        val hash = sha256Hex(track.id)
+        val partFile = File(streamTracksCacheDir, "${hash}__${stream.source.name}_${System.currentTimeMillis()}.part")
+        val targetFile = File(streamTracksCacheDir, "${hash}__${stream.source.name}.$ext")
+
+        val request = Request.Builder()
+            .url(stream.audioUrl)
+            .header("User-Agent", stream.audioUserAgent ?: MultiSourceAudioClient.WEB_USER_AGENT)
+            .header("Accept", "*/*")
+            .get()
+            .build()
+
+        return try {
+            streamDownloadClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return CacheDownloadOutcome.Failed(
+                        "HTTP ${response.code}",
+                        httpCode = response.code
+                    )
+                }
+                val contentType = response.header("Content-Type")?.lowercase().orEmpty()
+                if (contentType.contains("text/html") || contentType.contains("mpegurl")) {
+                    return CacheDownloadOutcome.Failed("Unsupported content type: $contentType")
+                }
+                val body = response.body ?: return CacheDownloadOutcome.Failed("Empty response body")
+                val expectedLen = body.contentLength()
+                if (expectedLen > MAX_CACHEABLE_TRACK_BYTES) {
+                    return CacheDownloadOutcome.TooLarge
+                }
+
+                var downloaded = 0L
+                body.byteStream().use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var read: Int
+                        while (input.read(buffer).also { read = it } != -1) {
+                            downloaded += read
+                            if (downloaded > MAX_CACHEABLE_TRACK_BYTES) {
+                                runCatching { partFile.delete() }
+                                return CacheDownloadOutcome.TooLarge
+                            }
+                            output.write(buffer, 0, read)
+                        }
+                    }
+                }
+
+                if (expectedLen > 0L && downloaded < expectedLen) {
+                    runCatching { partFile.delete() }
+                    return CacheDownloadOutcome.Failed("Truncated download ($downloaded/$expectedLen)")
+                }
+                val minBytes = if (track.durationMs >= 75_000L) MIN_LONG_TRACK_BYTES else 16_384L
+                if (downloaded < minBytes) {
+                    runCatching { partFile.delete() }
+                    return CacheDownloadOutcome.Failed("Preview or incomplete audio ($downloaded bytes)")
+                }
+
+                synchronized(streamCacheCleanupLock) {
+                    deleteCachedStreamFilesForTrack(track.id)
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        runCatching { partFile.delete() }
+                    }
+                }
+                pruneStreamTracksCacheIfNeeded()
+
+                val mime = when (ext) {
+                    "mp3" -> "audio/mpeg"
+                    "webm" -> "audio/webm"
+                    else -> "audio/mp4"
+                }
+                CacheDownloadOutcome.Cached(
+                    stream.copy(
+                        audioUrl = targetFile.toURI().toString(),
+                        audioUserAgent = null,
+                        mimeType = mime
+                    )
+                )
+            }
+        } catch (t: Throwable) {
+            runCatching { partFile.delete() }
+            CacheDownloadOutcome.Failed(t.message ?: "Download failed")
+        }
+    }
+
+    private sealed interface CacheDownloadOutcome {
+        data class Cached(val stream: ResolvedStream) : CacheDownloadOutcome
+        data object TooLarge : CacheDownloadOutcome
+        data class Failed(val reason: String, val httpCode: Int? = null) : CacheDownloadOutcome
+    }
+
+    /**
+     * Sub-second progressive download-to-cache stream for active playback:
+     * Opens ONE sequential HTTP GET writing to stream_tracks_cache and starts playback
+     * as soon as the initial ~160 KB arrives (~0.4–1.5s), while downloading the full track
+     * in the background so seeking anywhere is local and immune to CDN 403/416 drops.
+     */
+    suspend fun resolveAndStreamWithLocalCache(
+        track: Track,
+        excludedSources: Set<StreamSource> = emptySet(),
+        forceRefresh: Boolean = false
+    ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
+        findLocalDownloadedStream(track)?.let { return@withContext Result.success(it) }
+
+        if (forceRefresh) {
+            invalidateCachedStream(track.id)
+        } else {
+            findCompleteCachedAudioStream(track)?.let { cachedLocal ->
+                if (cachedLocal.source !in excludedSources) {
+                    return@withContext Result.success(cachedLocal)
+                }
+            }
+        }
+
+        val currentSettings = settingsStore.settingsFlow.first()
+        if (currentSettings.offlineModeOnly) {
+            return@withContext Result.failure(
+                StreamResolutionException(
+                    TrackUnavailableInfo(
+                        kind = TrackUnavailableKind.SOURCE_ERROR,
+                        detailMessage = "Включён режим «Только офлайн». Скачайте трек заранее или отключите офлайн-режим."
+                    )
+                )
+            )
+        }
+        if (!isNetworkAvailable()) {
+            return@withContext Result.failure(
+                StreamResolutionException(
+                    TrackUnavailableInfo(
+                        kind = TrackUnavailableKind.SOURCE_ERROR,
+                        detailMessage = "Нет подключения к интернету. Доступны только скачанные треки."
+                    )
+                )
+            )
+        }
+
+        val dedupKey = "${track.id}|${excludedSources.joinToString(",") { it.name }}"
+        if (!forceRefresh) {
+            activeProgressiveSessions[dedupKey]?.let { existing ->
+                if (existing.failure == null) {
+                    existing.completedFile?.takeIf { it.exists() }?.let { doneFile ->
+                        findCompleteCachedAudioStream(track)?.let { return@withContext Result.success(it) }
+                    }
+                    inFlightProgressiveReady[dedupKey]?.let { readyDef ->
+                        if (readyDef.isActive || readyDef.isCompleted) {
+                            val r = runCatching { readyDef.await() }.getOrNull()
+                            if (r != null && r.isSuccess) return@withContext r
+                        }
+                    }
+                }
+            }
+            inFlightProgressiveReady[dedupKey]?.let { existing ->
+                if (existing.isActive) return@withContext existing.await()
+            }
+        }
+
+        val readyDeferred = CompletableDeferred<Result<ResolvedStream>>()
+        if (!forceRefresh) {
+            inFlightProgressiveReady[dedupKey] = readyDeferred
+        }
+
+        backgroundIoScope.launch {
+            try {
+                val workingExcluded = excludedSources.toMutableSet()
+                var lastFailure: Throwable? = null
+                var directFallbackForLargeMix: ResolvedStream? = null
+                val deadlineMs = System.currentTimeMillis() + 9_500L
+
+                for (attempt in 0 until 2) {
+                    if (attempt > 0 && System.currentTimeMillis() >= deadlineMs) break
+                    val candidateRes = resolveStreamForTrack(
+                        track = track,
+                        excludedSources = workingExcluded,
+                        progressiveOnly = true
+                    )
+                    val candidate = candidateRes.getOrElse { err ->
+                        lastFailure = err
+                        break
+                    }
+                    if (candidate.source == StreamSource.LOCAL_CACHE ||
+                        candidate.audioUrl.startsWith("file:", ignoreCase = true) ||
+                        isLongMixOrPodcast(track)
+                    ) {
+                        readyDeferred.complete(Result.success(candidate))
+                        return@launch
+                    }
+
+                    val ext = when {
+                        candidate.mimeType?.contains("webm") == true || candidate.audioUrl.contains(".webm", ignoreCase = true) -> "webm"
+                        candidate.mimeType?.contains("mpeg") == true || candidate.audioUrl.contains(".mp3", ignoreCase = true) -> "mp3"
+                        else -> "m4a"
+                    }
+                    val hash = sha256Hex(track.id)
+                    val sessionKey = "${hash}_${System.nanoTime()}"
+                    val partFile = File(streamTracksCacheDir, "${hash}__${candidate.source.name}_${System.currentTimeMillis()}.part")
+                    val targetFile = File(streamTracksCacheDir, "${hash}__${candidate.source.name}.$ext")
+                    val mime = when (ext) {
+                        "mp3" -> "audio/mpeg"
+                        "webm" -> "audio/webm"
+                        else -> "audio/mp4"
+                    }
+
+                    val req = Request.Builder()
+                        .url(candidate.audioUrl)
+                        .header("User-Agent", candidate.audioUserAgent ?: MultiSourceAudioClient.WEB_USER_AGENT)
+                        .header("Accept", "*/*")
+                        .get()
+                        .build()
+
+                    var shouldTryNextCandidate = false
+                    try {
+                        streamDownloadClient.newCall(req).execute().use { response ->
+                            if (!response.isSuccessful) {
+                                lastFailure = StreamResolutionException(
+                                    TrackUnavailableInfo(
+                                        kind = if (response.code == 451) TrackUnavailableKind.GEO_BLOCKED else TrackUnavailableKind.SOURCE_ERROR,
+                                        detailMessage = "HTTP ${response.code}",
+                                        httpCode = response.code
+                                    )
+                                )
+                                shouldTryNextCandidate = true
+                            } else {
+                                val contentType = response.header("Content-Type")?.lowercase().orEmpty()
+                                val body = response.body
+                                val expectedLen = body?.contentLength() ?: -1L
+                                val minBytes = if (track.durationMs >= 75_000L) MIN_LONG_TRACK_BYTES else 16_384L
+
+                                if (contentType.contains("text/html") || contentType.contains("mpegurl") || body == null) {
+                                    lastFailure = StreamResolutionException(
+                                        TrackUnavailableInfo(TrackUnavailableKind.SOURCE_ERROR, "Неподдерживаемый поток: $contentType")
+                                    )
+                                    shouldTryNextCandidate = true
+                                } else if (expectedLen > MAX_CACHEABLE_TRACK_BYTES) {
+                                    directFallbackForLargeMix = candidate
+                                    readyDeferred.complete(Result.success(candidate))
+                                    return@launch
+                                } else if (expectedLen in 1L until minBytes) {
+                                    lastFailure = StreamResolutionException(
+                                        TrackUnavailableInfo(TrackUnavailableKind.SOURCE_ERROR, "Ознакомительный 30с фрагмент ($expectedLen байт)")
+                                    )
+                                    shouldTryNextCandidate = true
+                                } else {
+                                    val session = ProgressiveStreamSession(sessionKey, partFile).apply {
+                                        expectedTotalBytes = expectedLen
+                                    }
+                                    progressiveSessionsByKey[sessionKey] = session
+                                    activeProgressiveSessions[dedupKey] = session
+
+                                    var downloaded = 0L
+                                    var signalledReady = false
+                                    try {
+                                        body.byteStream().use { input ->
+                                            FileOutputStream(partFile).use { output ->
+                                                val buffer = ByteArray(16 * 1024)
+                                                var read: Int
+                                                while (input.read(buffer).also { read = it } != -1) {
+                                                    output.write(buffer, 0, read)
+                                                    output.flush()
+                                                    downloaded += read
+                                                    synchronized(session.lock) {
+                                                        session.bytesWritten = downloaded
+                                                        session.lock.notifyAll()
+                                                    }
+                                                    if (!signalledReady && downloaded >= PROGRESSIVE_START_BYTES) {
+                                                        signalledReady = true
+                                                        recordSourceSuccess(candidate.source)
+                                                        readyDeferred.complete(
+                                                            Result.success(
+                                                                candidate.copy(
+                                                                    audioUrl = "qwsturs-cache://$sessionKey",
+                                                                    audioUserAgent = null,
+                                                                    mimeType = mime
+                                                                )
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (expectedLen > 0L && downloaded < expectedLen) {
+                                            throw IllegalStateException("Truncated download ($downloaded/$expectedLen)")
+                                        }
+                                        if (downloaded < minBytes) {
+                                            throw IllegalStateException("Incomplete audio ($downloaded bytes)")
+                                        }
+
+                                        synchronized(streamCacheCleanupLock) {
+                                            deleteCachedStreamFilesForTrack(track.id)
+                                            if (!partFile.renameTo(targetFile)) {
+                                                partFile.copyTo(targetFile, overwrite = true)
+                                                runCatching { partFile.delete() }
+                                            }
+                                        }
+                                        synchronized(session.lock) {
+                                            session.completedFile = targetFile
+                                            session.bytesWritten = targetFile.length()
+                                            session.isFinished = true
+                                            session.lock.notifyAll()
+                                        }
+                                        pruneStreamTracksCacheIfNeeded()
+                                        if (!signalledReady) {
+                                            recordSourceSuccess(candidate.source)
+                                            readyDeferred.complete(
+                                                Result.success(
+                                                    candidate.copy(
+                                                        audioUrl = targetFile.toURI().toString(),
+                                                        audioUserAgent = null,
+                                                        mimeType = mime
+                                                    )
+                                                )
+                                            )
+                                        }
+                                        return@launch
+                                    } catch (dlErr: Throwable) {
+                                        runCatching { partFile.delete() }
+                                        synchronized(session.lock) {
+                                            session.failure = dlErr
+                                            session.isFinished = true
+                                            session.lock.notifyAll()
+                                        }
+                                        activeProgressiveSessions.remove(dedupKey, session)
+                                        if (signalledReady) {
+                                            // Audio was already playing; playback listener will handle failover if needed
+                                            return@launch
+                                        }
+                                        lastFailure = StreamResolutionException(
+                                            TrackUnavailableInfo(
+                                                TrackUnavailableKind.SOURCE_ERROR,
+                                                dlErr.message ?: "Ошибка скачивания потока"
+                                            )
+                                        )
+                                        shouldTryNextCandidate = true
+                                    }
+                                }
+                            }
+                        }
+                    } catch (netErr: Throwable) {
+                        runCatching { partFile.delete() }
+                        lastFailure = StreamResolutionException(
+                            TrackUnavailableInfo(TrackUnavailableKind.SOURCE_ERROR, netErr.message ?: "Сетевая ошибка")
+                        )
+                        shouldTryNextCandidate = true
+                    }
+
+                    if (shouldTryNextCandidate) {
+                        recordSourceFailure(candidate.source)
+                        synchronized(streamCache) { streamCache.remove(track.id) }
+                        if (candidate.source != StreamSource.UNKNOWN) {
+                            workingExcluded.add(candidate.source)
+                        } else {
+                            break
+                        }
+                    }
+                }
+
+                directFallbackForLargeMix?.let {
+                    readyDeferred.complete(Result.success(it))
+                    return@launch
+                }
+
+                val hlsFallback = resolveStreamForTrack(
+                    track = track,
+                    excludedSources = workingExcluded,
+                    progressiveOnly = false
+                )
+                val hlsCandidate = hlsFallback.getOrNull()
+                if (hlsCandidate != null && hlsCandidate.audioUrl.contains(".m3u8", ignoreCase = true)) {
+                    readyDeferred.complete(Result.success(hlsCandidate))
+                    return@launch
+                }
+
+                readyDeferred.complete(
+                    Result.failure(lastFailure ?: hlsFallback.exceptionOrNull() ?: IllegalStateException("Не удалось загрузить «${track.title}»"))
+                )
+            } finally {
+                inFlightProgressiveReady.remove(dedupKey, readyDeferred)
+            }
+        }
+
+        readyDeferred.await()
+    }
+
+    /**
+     * Resolves an audio stream, downloads the complete file into stream_tracks_cache (<= 18 MB),
+     * validates integrity, and returns a local file:// ResolvedStream for instant 0ms seek & uninterrupted playback.
+     */
+    suspend fun resolveAndDownloadFullTrackToCache(
+        track: Track,
+        excludedSources: Set<StreamSource> = emptySet(),
+        forceRefresh: Boolean = false
+    ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
+        findLocalDownloadedStream(track)?.let { return@withContext Result.success(it) }
+
+        if (forceRefresh) {
+            invalidateCachedStream(track.id)
+        } else {
+            findCompleteCachedAudioStream(track)?.let { cachedLocal ->
+                if (cachedLocal.source !in excludedSources) {
+                    return@withContext Result.success(cachedLocal)
+                }
+            }
+        }
+
+        val currentSettings = settingsStore.settingsFlow.first()
+        if (currentSettings.offlineModeOnly) {
+            return@withContext Result.failure(
+                StreamResolutionException(
+                    TrackUnavailableInfo(
+                        kind = TrackUnavailableKind.SOURCE_ERROR,
+                        detailMessage = "Включён режим «Только офлайн». Скачайте трек заранее или отключите офлайн-режим."
+                    )
+                )
+            )
+        }
+        if (!isNetworkAvailable()) {
+            return@withContext Result.failure(
+                StreamResolutionException(
+                    TrackUnavailableInfo(
+                        kind = TrackUnavailableKind.SOURCE_ERROR,
+                        detailMessage = "Нет подключения к интернету. Доступны только скачанные треки."
+                    )
+                )
+            )
+        }
+
+        val dedupKey = "${track.id}|${excludedSources.joinToString(",") { it.name }}"
+        if (!forceRefresh) {
+            inFlightFullDownloads[dedupKey]?.let { existingJob ->
+                if (existingJob.isActive) {
+                    return@withContext existingJob.await()
+                }
+            }
+        }
+
+        val deferred = backgroundIoScope.async {
+            try {
+                val workingExcluded = excludedSources.toMutableSet()
+                var lastFailure: Throwable? = null
+                var directFallbackForLargeMix: ResolvedStream? = null
+                val deadlineMs = System.currentTimeMillis() + 12_000L
+
+                for (attempt in 0 until 2) {
+                    if (attempt > 0 && System.currentTimeMillis() >= deadlineMs) break
+                    val resolvedRes = resolveStreamForTrack(
+                        track = track,
+                        excludedSources = workingExcluded,
+                        progressiveOnly = true
+                    )
+                    val candidate = resolvedRes.getOrElse { err ->
+                        lastFailure = err
+                        break
+                    }
+
+                    if (candidate.source == StreamSource.LOCAL_CACHE ||
+                        candidate.audioUrl.startsWith("file:", ignoreCase = true)
+                    ) {
+                        return@async Result.success(candidate)
+                    }
+
+                    if (isLongMixOrPodcast(track)) {
+                        return@async Result.success(candidate)
+                    }
+
+                    when (val dlOutcome = downloadCandidateToCacheFile(track, candidate)) {
+                        is CacheDownloadOutcome.Cached -> {
+                            recordSourceSuccess(candidate.source)
+                            return@async Result.success(dlOutcome.stream)
+                        }
+                        CacheDownloadOutcome.TooLarge -> {
+                            directFallbackForLargeMix = candidate
+                            return@async Result.success(candidate)
+                        }
+                        is CacheDownloadOutcome.Failed -> {
+                            recordSourceFailure(candidate.source)
+                            synchronized(streamCache) { streamCache.remove(track.id) }
+                            if (candidate.source != StreamSource.UNKNOWN) {
+                                workingExcluded.add(candidate.source)
+                            } else {
+                                lastFailure = StreamResolutionException(
+                                    TrackUnavailableInfo(
+                                        kind = TrackUnavailableKind.SOURCE_ERROR,
+                                        detailMessage = dlOutcome.reason,
+                                        httpCode = dlOutcome.httpCode
+                                    )
+                                )
+                                break
+                            }
+                            lastFailure = StreamResolutionException(
+                                TrackUnavailableInfo(
+                                    kind = if (dlOutcome.httpCode == 451) TrackUnavailableKind.GEO_BLOCKED else TrackUnavailableKind.SOURCE_ERROR,
+                                    detailMessage = dlOutcome.reason,
+                                    httpCode = dlOutcome.httpCode
+                                )
+                            )
+                        }
+                    }
+                }
+
+                directFallbackForLargeMix?.let { return@async Result.success(it) }
+
+                // Final fallback: ONLY use HLS (.m3u8) from non-excluded sources, never re-emit failed progressive 403 URLs!
+                val hlsFallback = resolveStreamForTrack(
+                    track = track,
+                    excludedSources = workingExcluded,
+                    progressiveOnly = false
+                )
+                val hlsCandidate = hlsFallback.getOrNull()
+                if (hlsCandidate != null && hlsCandidate.audioUrl.contains(".m3u8", ignoreCase = true)) {
+                    return@async Result.success(hlsCandidate)
+                }
+
+                Result.failure(
+                    lastFailure ?: hlsFallback.exceptionOrNull() ?: IllegalStateException("Не удалось загрузить «${track.title}»")
+                )
+            } finally {
+                inFlightFullDownloads.remove(dedupKey)
+            }
+        }
+
+        val prior = inFlightFullDownloads.putIfAbsent(dedupKey, deferred)
+        if (prior != null && prior.isActive && !forceRefresh) {
+            deferred.cancel()
+            return@withContext prior.await()
+        }
+        inFlightFullDownloads[dedupKey] = deferred
+        deferred.await()
+    }
+
     /**
      * Full smart prefetch for an upcoming queue track:
-     * 1) Resolves stream URL into streamCache (skipped for offline files)
-     * 2) Warms first ~384 KB directly into Media3 SimpleCache (if enabled & not HLS/local)
-     * 3) Prefetches lyrics into Room lyrics_cache so Lyrics view opens instantaneously!
+     * 1) Resolves and downloads the complete track into stream_tracks_cache so Next skips start in 0ms
+     * 2) Prefetches lyrics into Room lyrics_cache so Lyrics view opens instantaneously!
      */
     suspend fun prefetchTrackFully(
         track: Track,
         warmAudioBytes: Boolean = true,
         prefetchLyrics: Boolean = true,
-        warmBytesLimit: Long = PREFETCH_WARM_BYTES
+        @Suppress("UNUSED_PARAMETER") warmBytesLimit: Long = PREFETCH_WARM_BYTES
     ) = withContext(Dispatchers.IO) {
         val currentSettings = settingsStore.settingsFlow.first()
         if (currentSettings.offlineModeOnly || !isNetworkAvailable()) return@withContext
 
         coroutineScope {
-            // A. Stream URL + Byte Warm-up
+            // A. Full audio download into stream_tracks_cache
             launch {
                 val localHit = findLocalDownloadedStream(track)
                 if (localHit != null) return@launch
-
-                val now = System.currentTimeMillis()
-                val existing = synchronized(streamCache) { streamCache.get(track.id) }
-                val stream = if (existing != null &&
-                    existing.quality == currentSettings.audioQuality &&
-                    now - existing.cachedAtMs < STREAM_CACHE_TTL_MS
-                ) {
-                    existing.stream
+                if (warmAudioBytes) {
+                    resolveAndDownloadFullTrackToCache(track)
                 } else {
-                    resolveStreamForTrack(track).getOrNull()
-                }
-                if (warmAudioBytes && warmBytesLimit > 0L && stream != null && stream.source != StreamSource.LOCAL_CACHE) {
-                    warmAudioBytesInCache(stream.audioUrl, maxBytes = warmBytesLimit)
+                    resolveStreamForTrack(track, progressiveOnly = true)
                 }
             }
 
@@ -349,19 +1002,12 @@ class MusicRepository(
         val distinct = tracks.distinctBy { it.id }.take(3)
         coroutineScope {
             distinct.forEachIndexed { idx, track ->
-                val warmLimit = when {
-                    !warmAudioBytes -> 0L
-                    idx == 0 -> PREFETCH_WARM_BYTES
-                    idx == 1 -> PREFETCH_SECONDARY_WARM_BYTES
-                    else -> PREFETCH_TERTIARY_WARM_BYTES
-                }
                 launch(Dispatchers.IO) {
                     runCatching {
                         prefetchTrackFully(
                             track = track,
-                            warmAudioBytes = warmAudioBytes && warmLimit > 0L,
-                            prefetchLyrics = prefetchLyrics && idx < 2,
-                            warmBytesLimit = warmLimit
+                            warmAudioBytes = warmAudioBytes,
+                            prefetchLyrics = prefetchLyrics && idx < 3
                         )
                     }
                 }
@@ -780,6 +1426,14 @@ class MusicRepository(
             send(ProgressiveSearchUpdate(emptyList(), isStillSearching = false))
             return@channelFlow
         }
+        val cacheKey = trimmed.lowercase()
+        val now = System.currentTimeMillis()
+        synchronized(searchResultsCache) { searchResultsCache.get(cacheKey) }?.let { (ts, cachedList) ->
+            if (now - ts < 120_000L && cachedList.isNotEmpty()) {
+                send(ProgressiveSearchUpdate(cachedList, isStillSearching = false))
+                return@channelFlow
+            }
+        }
         if (!isNetworkAvailable()) {
             send(
                 ProgressiveSearchUpdate(
@@ -792,8 +1446,7 @@ class MusicRepository(
         }
 
         val token = tokenStore.getYandexToken()
-        // Snapshot downloaded tracks once so search results immediately know which songs are offline
-        val downloadedByKey = withContext(Dispatchers.IO) {
+        val downloadedByKeyDeferred = async(Dispatchers.IO) {
             dao.getDownloadedTracks().associateBy {
                 "${normalizeArtistForMatch(it.artist)}|${it.title.lowercase().trim()}"
             }
@@ -803,7 +1456,7 @@ class MusicRepository(
         val remaining = AtomicInteger(0)
         val youtubeReturnedAny = AtomicBoolean(false)
 
-        fun buildMergedList(): List<Track> {
+        fun buildMergedList(downloadedByKey: Map<String, com.example.data.local.TrackEntity>): List<Track> {
             val ordered = buckets.entries
                 .sortedBy { it.key }
                 .flatMap { it.value }
@@ -827,45 +1480,99 @@ class MusicRepository(
 
         suspend fun emitProgress() {
             val left = remaining.get()
+            val downloadedByKey = downloadedByKeyDeferred.await()
+            val merged = buildMergedList(downloadedByKey)
+            if (left <= 0 && merged.isNotEmpty()) {
+                synchronized(searchResultsCache) {
+                    searchResultsCache.put(cacheKey, System.currentTimeMillis() to merged)
+                }
+            }
             send(
                 ProgressiveSearchUpdate(
-                    tracks = buildMergedList(),
+                    tracks = merged,
                     isStillSearching = left > 0
                 )
             )
         }
 
-        val providerTasks: List<Pair<Int, suspend () -> List<Track>>> = buildList {
-            if (!token.isNullOrBlank()) {
-                add(0 to { yandexClient.searchTracks(token, trimmed).getOrDefault(emptyList()) })
+        fun isSearchSourceReady(key: String): Boolean {
+            val until = searchTimeoutCooldownUntil[key] ?: return true
+            return System.currentTimeMillis() >= until
+        }
+
+        data class SearchTaskSpec(
+            val priority: Int,
+            val key: String,
+            val timeoutMs: Long,
+            val run: suspend () -> List<Track>
+        )
+
+        val providerTasks: List<SearchTaskSpec> = buildList {
+            if (!token.isNullOrBlank() && isSearchSourceReady("YANDEX")) {
+                add(SearchTaskSpec(0, "YANDEX", 2_300L) {
+                    yandexClient.searchTracks(token, trimmed).getOrThrow()
+                })
             }
-            add(1 to { multiSourceClient.searchHitmoTracks(trimmed, limit = 12) })
-            add(2 to {
-                val yt = innerTubeClient.searchMusicTracks(trimmed, limit = 18).getOrDefault(emptyList())
-                if (yt.isNotEmpty()) youtubeReturnedAny.set(true)
-                yt
-            })
-            add(3 to { multiSourceClient.searchSaavnTracks(trimmed, limit = 8) })
-            add(4 to { multiSourceClient.searchSoundCloudTracks(trimmed, limit = 10) })
-            add(5 to { multiSourceClient.searchAudiusTracks(trimmed, limit = 6) })
-            // Piped relay wakes up after 950ms ONLY if direct YouTube Music hasn't returned results
-            add(6 to {
-                delay(950L)
-                if (youtubeReturnedAny.get()) emptyList()
-                else multiSourceClient.searchPipedTracks(trimmed, limit = 12)
-            })
+            if (isSearchSourceReady("HITMO")) {
+                add(SearchTaskSpec(1, "HITMO", 2_300L) {
+                    multiSourceClient.searchHitmoTracks(trimmed, limit = 12)
+                })
+            }
+            if (isSearchSourceReady("INNERTUBE")) {
+                add(SearchTaskSpec(2, "INNERTUBE", 2_300L) {
+                    val yt = innerTubeClient.searchMusicTracks(trimmed, limit = 18).getOrThrow()
+                    if (yt.isNotEmpty()) youtubeReturnedAny.set(true)
+                    yt
+                })
+            }
+            if (isSearchSourceReady("SAAVN")) {
+                add(SearchTaskSpec(3, "SAAVN", 1_900L) {
+                    multiSourceClient.searchSaavnTracks(trimmed, limit = 8)
+                })
+            }
+            if (isSearchSourceReady("SOUNDCLOUD")) {
+                add(SearchTaskSpec(4, "SOUNDCLOUD", 1_900L) {
+                    multiSourceClient.searchSoundCloudTracks(trimmed, limit = 10)
+                })
+            }
+            if (isSearchSourceReady("AUDIUS")) {
+                add(SearchTaskSpec(5, "AUDIUS", 1_900L) {
+                    multiSourceClient.searchAudiusTracks(trimmed, limit = 6)
+                })
+            }
+            if (isSearchSourceReady("PIPED")) {
+                add(SearchTaskSpec(6, "PIPED", 1_650L) {
+                    delay(550L)
+                    val primaryCount = (buckets[0]?.size ?: 0) + (buckets[1]?.size ?: 0) + (buckets[2]?.size ?: 0)
+                    if (youtubeReturnedAny.get() || primaryCount >= 4) emptyList()
+                    else multiSourceClient.searchPipedTracks(trimmed, limit = 12)
+                })
+            }
+        }
+
+        if (providerTasks.isEmpty()) {
+            searchTimeoutCooldownUntil.clear()
+            send(ProgressiveSearchUpdate(emptyList(), isStillSearching = false))
+            return@channelFlow
         }
 
         remaining.set(providerTasks.size)
 
         coroutineScope {
-            providerTasks.forEach { (priority, task) ->
+            providerTasks.forEach { spec ->
                 launch(Dispatchers.IO) {
-                    val found = withTimeoutOrNull(3_800L) {
-                        runCatching { task() }.getOrDefault(emptyList())
-                    }.orEmpty()
-                    if (found.isNotEmpty()) {
-                        buckets[priority] = found
+                    val found = withTimeoutOrNull(spec.timeoutMs) {
+                        runCatching { spec.run() }.onFailure {
+                            searchTimeoutCooldownUntil[spec.key] = System.currentTimeMillis() + 45_000L
+                        }.getOrNull()
+                    }
+                    if (found == null) {
+                        searchTimeoutCooldownUntil[spec.key] = System.currentTimeMillis() + 45_000L
+                    } else {
+                        searchTimeoutCooldownUntil.remove(spec.key)
+                        if (found.isNotEmpty()) {
+                            buckets[spec.priority] = found
+                        }
                     }
                     remaining.decrementAndGet()
                     emitProgress()
@@ -993,31 +1700,33 @@ class MusicRepository(
                     StreamSource.YANDEX_DIRECT !in excludedSources
                 ) {
                     add(raceScope.launch {
-                        if (currentSettings.preferUncensored) delay(2150L)
-                        when (val yandexOutcome = yandexClient.resolveDirectStreamDetailed(
-                            token = token,
-                            yandexTrackId = latest.yandexId,
-                            quality = currentSettings.audioQuality,
-                            trackDurationMs = latest.durationMs
-                        )) {
-                            is YandexMusicClient.YandexDirectOutcome.Success -> {
-                                submitSuccess(
-                                    ResolvedStream(
-                                        audioUrl = yandexOutcome.url,
-                                        videoCanvasUrl = null,
-                                        source = StreamSource.YANDEX_DIRECT,
-                                        youtubeVideoId = latest.youtubeVideoId,
-                                        mimeType = "audio/mpeg"
+                        if (currentSettings.preferUncensored) delay(700L)
+                        withTimeoutOrNull(3_600L) {
+                            when (val yandexOutcome = yandexClient.resolveDirectStreamDetailed(
+                                token = token,
+                                yandexTrackId = latest.yandexId,
+                                quality = currentSettings.audioQuality,
+                                trackDurationMs = latest.durationMs
+                            )) {
+                                is YandexMusicClient.YandexDirectOutcome.Success -> {
+                                    submitSuccess(
+                                        ResolvedStream(
+                                            audioUrl = yandexOutcome.url,
+                                            videoCanvasUrl = null,
+                                            source = StreamSource.YANDEX_DIRECT,
+                                            youtubeVideoId = latest.youtubeVideoId,
+                                            mimeType = "audio/mpeg"
+                                        )
                                     )
-                                )
+                                }
+                                is YandexMusicClient.YandexDirectOutcome.GeoBlocked -> {
+                                    noteGeoBlock(
+                                        yandexOutcome.httpCode,
+                                        "Трек ограничен в вашем регионе на Яндекс Музыке (HTTP ${yandexOutcome.httpCode})"
+                                    )
+                                }
+                                YandexMusicClient.YandexDirectOutcome.Unavailable -> Unit
                             }
-                            is YandexMusicClient.YandexDirectOutcome.GeoBlocked -> {
-                                noteGeoBlock(
-                                    yandexOutcome.httpCode,
-                                    "Трек ограничен в вашем регионе на Яндекс Музыке (HTTP ${yandexOutcome.httpCode})"
-                                )
-                            }
-                            YandexMusicClient.YandexDirectOutcome.Unavailable -> Unit
                         }
                     })
                 }
@@ -1025,12 +1734,14 @@ class MusicRepository(
                 // A. Hitmo MP3 (works fast in Russia & globally without VPN)
                 if (StreamSource.HITMO !in excludedSources) {
                     add(raceScope.launch {
-                        if (currentSettings.preferUncensored) delay(1650L)
-                        else if (isSourceOnCooldown(StreamSource.HITMO)) delay(650L)
-                        when (val res = multiSourceClient.resolveHitmoStream(latest.artist, latest.title, latest.durationMs)) {
-                            is MultiSourceStreamOutcome.Success -> submitSuccess(res.stream)
-                            is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(res.httpCode, res.reason)
-                            MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.HITMO)
+                        if (currentSettings.preferUncensored) delay(250L)
+                        else if (isSourceOnCooldown(StreamSource.HITMO)) delay(450L)
+                        withTimeoutOrNull(3_800L) {
+                            when (val res = multiSourceClient.resolveHitmoStream(latest.artist, latest.title, latest.durationMs)) {
+                                is MultiSourceStreamOutcome.Success -> submitSuccess(res.stream)
+                                is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(res.httpCode, res.reason)
+                                MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.HITMO)
+                            }
                         }
                     })
                 }
@@ -1038,11 +1749,13 @@ class MusicRepository(
                 // B. JioSaavn Direct AAC/MP4
                 if (StreamSource.SAAVN !in excludedSources) {
                     add(raceScope.launch {
-                        if (isSourceOnCooldown(StreamSource.SAAVN)) delay(650L)
-                        when (val res = multiSourceClient.resolveSaavnStream(latest.artist, latest.title, latest.durationMs, currentSettings.audioQuality)) {
-                            is MultiSourceStreamOutcome.Success -> submitSuccess(res.stream)
-                            is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(res.httpCode, res.reason)
-                            MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.SAAVN)
+                        if (isSourceOnCooldown(StreamSource.SAAVN)) delay(450L)
+                        withTimeoutOrNull(3_800L) {
+                            when (val res = multiSourceClient.resolveSaavnStream(latest.artist, latest.title, latest.durationMs, currentSettings.audioQuality)) {
+                                is MultiSourceStreamOutcome.Success -> submitSuccess(res.stream)
+                                is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(res.httpCode, res.reason)
+                                MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.SAAVN)
+                            }
                         }
                     })
                 }
@@ -1050,47 +1763,49 @@ class MusicRepository(
                 // C. YouTube Music / InnerTube + Invidious fallback
                 if (StreamSource.INNERTUBE !in excludedSources || StreamSource.INVIDIOUS !in excludedSources) {
                     add(raceScope.launch {
-                        if (isSourceOnCooldown(StreamSource.INNERTUBE)) delay(750L)
-                        val videoId = latest.youtubeVideoId ?: innerTubeClient.findBestVideoId(
-                            artist = latest.artist,
-                            title = latest.title,
-                            targetDurationMs = latest.durationMs
-                        )
-                        if (!videoId.isNullOrBlank()) {
-                            runCatching {
-                                if (dao.getTrackById(latest.id) == null) {
-                                    dao.upsertTrack(latest.copy(youtubeVideoId = videoId).toEntity())
-                                } else {
-                                    dao.updateTrackYoutubeVideoId(latest.id, videoId)
-                                }
-                            }
-                            if (StreamSource.INNERTUBE !in excludedSources) {
-                                when (val ytOutcome = innerTubeClient.resolvePlayableStreamDetailed(
-                                    videoId = videoId,
-                                    quality = currentSettings.audioQuality,
-                                    includeVideoCanvas = false
-                                )) {
-                                    is InnerTubeClient.InnerTubeResolveOutcome.Success -> {
-                                        submitSuccess(ytOutcome.stream)
-                                        return@launch
-                                    }
-                                    is InnerTubeClient.InnerTubeResolveOutcome.GeoBlocked -> {
-                                        noteGeoBlock(ytOutcome.httpCode, ytOutcome.reason)
-                                    }
-                                    InnerTubeClient.InnerTubeResolveOutcome.Unavailable -> {
-                                        recordSourceFailure(StreamSource.INNERTUBE)
+                        if (isSourceOnCooldown(StreamSource.INNERTUBE)) delay(450L)
+                        withTimeoutOrNull(4_200L) {
+                            val videoId = latest.youtubeVideoId ?: innerTubeClient.findBestVideoId(
+                                artist = latest.artist,
+                                title = latest.title,
+                                targetDurationMs = latest.durationMs
+                            )
+                            if (!videoId.isNullOrBlank()) {
+                                runCatching {
+                                    if (dao.getTrackById(latest.id) == null) {
+                                        dao.upsertTrack(latest.copy(youtubeVideoId = videoId).toEntity())
+                                    } else {
+                                        dao.updateTrackYoutubeVideoId(latest.id, videoId)
                                     }
                                 }
-                            }
-                            if (StreamSource.INVIDIOUS !in excludedSources) {
-                                when (val invOutcome = multiSourceClient.resolveInvidiousStream(videoId, currentSettings.audioQuality)) {
-                                    is MultiSourceStreamOutcome.Success -> submitSuccess(invOutcome.stream)
-                                    is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(invOutcome.httpCode, invOutcome.reason)
-                                    MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.INVIDIOUS)
+                                if (StreamSource.INNERTUBE !in excludedSources) {
+                                    when (val ytOutcome = innerTubeClient.resolvePlayableStreamDetailed(
+                                        videoId = videoId,
+                                        quality = currentSettings.audioQuality,
+                                        includeVideoCanvas = false
+                                    )) {
+                                        is InnerTubeClient.InnerTubeResolveOutcome.Success -> {
+                                            submitSuccess(ytOutcome.stream)
+                                            return@withTimeoutOrNull
+                                        }
+                                        is InnerTubeClient.InnerTubeResolveOutcome.GeoBlocked -> {
+                                            noteGeoBlock(ytOutcome.httpCode, ytOutcome.reason)
+                                        }
+                                        InnerTubeClient.InnerTubeResolveOutcome.Unavailable -> {
+                                            recordSourceFailure(StreamSource.INNERTUBE)
+                                        }
+                                    }
                                 }
+                                if (StreamSource.INVIDIOUS !in excludedSources) {
+                                    when (val invOutcome = multiSourceClient.resolveInvidiousStream(videoId, currentSettings.audioQuality)) {
+                                        is MultiSourceStreamOutcome.Success -> submitSuccess(invOutcome.stream)
+                                        is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(invOutcome.httpCode, invOutcome.reason)
+                                        MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.INVIDIOUS)
+                                    }
+                                }
+                            } else {
+                                recordSourceFailure(StreamSource.INNERTUBE)
                             }
-                        } else {
-                            recordSourceFailure(StreamSource.INNERTUBE)
                         }
                     })
                 }
@@ -1098,17 +1813,19 @@ class MusicRepository(
                 // D. Piped Multi-Instance Parallel Relay
                 if (StreamSource.PIPED !in excludedSources) {
                     add(raceScope.launch {
-                        if (isSourceOnCooldown(StreamSource.PIPED)) delay(850L)
-                        when (val pipedOutcome = multiSourceClient.resolvePipedStream(
-                            videoId = latest.youtubeVideoId,
-                            artist = latest.artist,
-                            title = latest.title,
-                            targetDurationMs = latest.durationMs,
-                            quality = currentSettings.audioQuality
-                        )) {
-                            is MultiSourceStreamOutcome.Success -> submitSuccess(pipedOutcome.stream)
-                            is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(pipedOutcome.httpCode, pipedOutcome.reason)
-                            MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.PIPED)
+                        if (isSourceOnCooldown(StreamSource.PIPED)) delay(450L)
+                        withTimeoutOrNull(3_800L) {
+                            when (val pipedOutcome = multiSourceClient.resolvePipedStream(
+                                videoId = latest.youtubeVideoId,
+                                artist = latest.artist,
+                                title = latest.title,
+                                targetDurationMs = latest.durationMs,
+                                quality = currentSettings.audioQuality
+                            )) {
+                                is MultiSourceStreamOutcome.Success -> submitSuccess(pipedOutcome.stream)
+                                is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(pipedOutcome.httpCode, pipedOutcome.reason)
+                                MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.PIPED)
+                            }
                         }
                     })
                 }
@@ -1116,16 +1833,18 @@ class MusicRepository(
                 // E. SoundCloud (direct ID or cross-service match)
                 if (StreamSource.SOUNDCLOUD !in excludedSources) {
                     add(raceScope.launch {
-                        if (isSourceOnCooldown(StreamSource.SOUNDCLOUD)) delay(750L)
-                        val scOutcome = if (latest.source == "SOUNDCLOUD" || latest.id.startsWith("sc_")) {
-                            multiSourceClient.resolveSoundCloudById(latest.id.removePrefix("sc_"), progressiveOnly)
-                        } else {
-                            multiSourceClient.resolveSoundCloudStream(latest.artist, latest.title, latest.durationMs, progressiveOnly)
-                        }
-                        when (scOutcome) {
-                            is MultiSourceStreamOutcome.Success -> submitSuccess(scOutcome.stream)
-                            is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(scOutcome.httpCode, scOutcome.reason)
-                            MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.SOUNDCLOUD)
+                        if (isSourceOnCooldown(StreamSource.SOUNDCLOUD)) delay(450L)
+                        withTimeoutOrNull(3_800L) {
+                            val scOutcome = if (latest.source == "SOUNDCLOUD" || latest.id.startsWith("sc_")) {
+                                multiSourceClient.resolveSoundCloudById(latest.id.removePrefix("sc_"), progressiveOnly)
+                            } else {
+                                multiSourceClient.resolveSoundCloudStream(latest.artist, latest.title, latest.durationMs, progressiveOnly)
+                            }
+                            when (scOutcome) {
+                                is MultiSourceStreamOutcome.Success -> submitSuccess(scOutcome.stream)
+                                is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(scOutcome.httpCode, scOutcome.reason)
+                                MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.SOUNDCLOUD)
+                            }
                         }
                     })
                 }
@@ -1133,16 +1852,18 @@ class MusicRepository(
                 // F. Audius Open Music Network
                 if (StreamSource.AUDIUS !in excludedSources) {
                     add(raceScope.launch {
-                        if (isSourceOnCooldown(StreamSource.AUDIUS)) delay(750L)
-                        val auOutcome = if (latest.source == "AUDIUS" || latest.id.startsWith("au_")) {
-                            multiSourceClient.resolveAudiusById(latest.id.removePrefix("au_"))
-                        } else {
-                            multiSourceClient.resolveAudiusStream(latest.artist, latest.title, latest.durationMs)
-                        }
-                        when (auOutcome) {
-                            is MultiSourceStreamOutcome.Success -> submitSuccess(auOutcome.stream)
-                            is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(auOutcome.httpCode, auOutcome.reason)
-                            MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.AUDIUS)
+                        if (isSourceOnCooldown(StreamSource.AUDIUS)) delay(450L)
+                        withTimeoutOrNull(3_600L) {
+                            val auOutcome = if (latest.source == "AUDIUS" || latest.id.startsWith("au_")) {
+                                multiSourceClient.resolveAudiusById(latest.id.removePrefix("au_"))
+                            } else {
+                                multiSourceClient.resolveAudiusStream(latest.artist, latest.title, latest.durationMs)
+                            }
+                            when (auOutcome) {
+                                is MultiSourceStreamOutcome.Success -> submitSuccess(auOutcome.stream)
+                                is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(auOutcome.httpCode, auOutcome.reason)
+                                MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.AUDIUS)
+                            }
                         }
                     })
                 }
@@ -1153,7 +1874,7 @@ class MusicRepository(
                 if (!winner.isCompleted) winner.complete(null)
             }
 
-            withTimeoutOrNull(11_000L) {
+            withTimeoutOrNull(4_600L) {
                 winner.await()
             }
         } finally {
@@ -1287,6 +2008,23 @@ class MusicRepository(
                 async { runCatching { getOrFetchLyrics(track, forceRefresh = cachedLyrics != null) } }
             } else null
 
+            findCompleteCachedAudioStream(track)?.let { cachedLocal ->
+                val srcFile = runCatching { File(Uri.parse(cachedLocal.audioUrl).path.orEmpty()) }.getOrNull()
+                if (srcFile != null && srcFile.exists() && srcFile.length() > 16_384L) {
+                    val ext = srcFile.extension.ifBlank { "m4a" }
+                    val targetFile = File(tracksDir, "${sha256Hex(track.id)}.$ext")
+                    targetFileRef = targetFile
+                    require(isPathInsideTracksDir(targetFile)) { "Некорректный путь кэша" }
+                    srcFile.copyTo(targetFile, overwrite = true)
+                    if (targetFile.length() >= 8_192L) {
+                        dao.updateTrackDownload(track.id, targetFile.absolutePath, targetFile.length())
+                        lyricsJob?.let { withTimeoutOrNull(6_500L) { it.await() } }
+                        _downloads.update { it - track.id }
+                        return@runCatching targetFile
+                    }
+                }
+            }
+
             val stream = resolveStreamForTrack(track, progressiveOnly = true).getOrThrow()
             if (stream.source == StreamSource.LOCAL_CACHE) {
                 lyricsJob?.let { withTimeoutOrNull(3_500L) { it.await() } }
@@ -1309,7 +2047,7 @@ class MusicRepository(
 
             val request = Request.Builder()
                 .url(stream.audioUrl)
-                .header("User-Agent", MultiSourceAudioClient.WEB_USER_AGENT)
+                .header("User-Agent", stream.audioUserAgent ?: MultiSourceAudioClient.WEB_USER_AGENT)
                 .header("Accept", "*/*")
                 .get()
                 .build()
@@ -1387,7 +2125,8 @@ class MusicRepository(
     suspend fun getStorageStats(): StorageStats = withContext(Dispatchers.IO) {
         val audioBytes = tracksDir.listFiles()?.sumOf { it.length() } ?: 0L
         val imageCacheDir = File(context.cacheDir, "image_cache")
-        val imageBytes = imageCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        val streamCacheBytes = streamTracksCacheDir.listFiles()?.sumOf { it.length() } ?: 0L
+        val imageBytes = (imageCacheDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }) + streamCacheBytes
         val lyricsCount = dao.countLyricsCache()
         val downloadedCount = dao.getDownloadedTracks().size
         val statFs = runCatching { StatFs(context.filesDir.absolutePath) }.getOrNull()
@@ -1406,12 +2145,18 @@ class MusicRepository(
 
     suspend fun clearImageAndLyricsCache() = withContext(Dispatchers.IO) {
         File(context.cacheDir, "image_cache").deleteRecursively()
+        synchronized(streamCacheCleanupLock) {
+            streamTracksCacheDir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
         dao.clearLyricsCache()
     }
 
     suspend fun clearAllDownloadsAndCache() = withContext(Dispatchers.IO) {
         tracksDir.listFiles()?.forEach { it.delete() }
         File(context.cacheDir, "image_cache").deleteRecursively()
+        synchronized(streamCacheCleanupLock) {
+            streamTracksCacheDir.listFiles()?.forEach { runCatching { it.delete() } }
+        }
         dao.clearAllDownloadRecords()
         dao.clearLyricsCache()
     }
@@ -1970,13 +2715,11 @@ class MusicRepository(
     }
 
     suspend fun resolveUncensoredStream(track: Track): Result<ResolvedStream> {
-        synchronized(streamCache) {
-            streamCache.remove(track.id)
-        }
-        return resolveStreamForTrack(
+        invalidateCachedStream(track.id)
+        return resolveAndStreamWithLocalCache(
             track = track,
             excludedSources = setOf(StreamSource.YANDEX_DIRECT),
-            progressiveOnly = false
+            forceRefresh = true
         )
     }
 
@@ -2106,8 +2849,11 @@ class MusicRepository(
         private const val STREAM_CACHE_TTL_MS = 25L * 60L * 1000L
         private const val SOURCE_COOLDOWN_MS = 90_000L
         private const val PREFETCH_WARM_BYTES = 512L * 1024L
-        private const val PREFETCH_SECONDARY_WARM_BYTES = 256L * 1024L
-        private const val PREFETCH_TERTIARY_WARM_BYTES = 192L * 1024L
+        private const val STREAM_TRACKS_CACHE_MAX_BYTES = 300L * 1024L * 1024L
+        private const val STREAM_TRACKS_CACHE_TRIM_TARGET_BYTES = 240L * 1024L * 1024L
+        private const val MAX_CACHEABLE_TRACK_BYTES = 18L * 1024L * 1024L
+        private const val MIN_LONG_TRACK_BYTES = 650L * 1024L
+        private const val PROGRESSIVE_START_BYTES = 160L * 1024L
 
         private val MADKID_REGEX = Regex(
             "(?:^|[^a-zа-яё0-9])(mad\\s*k[i1]d|m[a1]dk[i1]d|m1k[i1]d|моткид|мадкид|м[а1]дкид|м1кид|мэдкид)(?:$|[^a-zа-яё0-9])",

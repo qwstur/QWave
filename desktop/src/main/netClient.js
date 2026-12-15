@@ -1,6 +1,10 @@
 'use strict';
 
 const tcp = require('net');
+const http = require('http');
+const https = require('https');
+const tls = require('tls');
+const { Readable } = require('stream');
 
 let directBypassVpn = true;
 
@@ -111,4 +115,64 @@ async function applyProxySettings(settings = {}) {
   return { mode, active: false, url: null, label: 'Системное / прямое' };
 }
 
-module.exports = { appFetch, applyProxySettings, detectAutoProxyUrl };
+function fetchViaHttpProxy(targetUrl, proxyUrl, headers = {}) {
+  return new Promise((resolve, reject) => {
+    let target;
+    let proxy;
+    try {
+      target = new URL(targetUrl);
+      proxy = new URL(proxyUrl);
+    } catch (e) {
+      return reject(e);
+    }
+    const targetPort = Number(target.port) || (target.protocol === 'https:' ? 443 : 80);
+    const proxyPort = Number(proxy.port) || 8080;
+    const connectReq = http.request({
+      host: proxy.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${target.hostname}:${targetPort}`
+    });
+    connectReq.setTimeout(10000, () => connectReq.destroy(new Error('Proxy connect timeout')));
+    connectReq.on('error', reject);
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        return reject(new Error(`Proxy CONNECT ${res.statusCode}`));
+      }
+      const isHttps = target.protocol === 'https:';
+      const transport = isHttps ? https : http;
+      const req = transport.request({
+        host: target.hostname,
+        port: targetPort,
+        path: `${target.pathname}${target.search}`,
+        method: 'GET',
+        headers,
+        agent: false,
+        createConnection: () => isHttps ? tls.connect({ socket, servername: target.hostname }) : socket
+      }, (upRes) => {
+        if (upRes.statusCode >= 300 && upRes.statusCode < 400 && upRes.headers.location) {
+          upRes.resume();
+          const nextUrl = new URL(upRes.headers.location, target).toString();
+          return fetchViaHttpProxy(nextUrl, proxyUrl, headers).then(resolve, reject);
+        }
+        const hdrs = new Headers();
+        for (const [k, v] of Object.entries(upRes.headers || {})) {
+          if (v !== undefined) hdrs.set(k, Array.isArray(v) ? v.join(', ') : String(v));
+        }
+        resolve({
+          ok: upRes.statusCode >= 200 && upRes.statusCode < 400,
+          status: upRes.statusCode || 502,
+          headers: hdrs,
+          body: Readable.toWeb(upRes)
+        });
+      });
+      req.setTimeout(25000, () => req.destroy(new Error('Upstream timeout')));
+      req.on('error', reject);
+      req.end();
+    });
+    connectReq.end();
+  });
+}
+
+module.exports = { appFetch, applyProxySettings, detectAutoProxyUrl, fetchViaHttpProxy };

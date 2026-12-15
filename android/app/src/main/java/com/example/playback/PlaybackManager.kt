@@ -6,7 +6,9 @@ import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
 import android.util.LruCache
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
@@ -174,6 +176,21 @@ class PlaybackManager(
                 if (realDur != null) {
                     _state.update { it.copy(durationMs = realDur) }
                 }
+                val pendingSeek = pendingSeekAfterReadyMs
+                if (pendingSeek != null && controller != null) {
+                    pendingSeekAfterReadyMs = null
+                    val targetPos = if (realDur != null && realDur > 1_200L) {
+                        pendingSeek.coerceIn(0L, realDur - 350L)
+                    } else {
+                        pendingSeek.coerceAtLeast(0L)
+                    }
+                    if (kotlin.math.abs(controller.currentPosition - targetPos) > 1_200L) {
+                        seekHoldPosMs = targetPos
+                        seekHoldUntilMs = System.currentTimeMillis() + 650L
+                        controller.seekTo(targetPos)
+                        _positionMs.value = targetPos
+                    }
+                }
                 val fadeIn = pendingFadeInMs
                 if (fadeIn > 0L && controller != null && controller.playWhenReady) {
                     pendingFadeInMs = 0L
@@ -192,6 +209,14 @@ class PlaybackManager(
             val failedTrack = _state.value.currentTrack
             val currentSource = _state.value.streamSource
             if (failedTrack != null) {
+                val resumePosMs = if (
+                    hasReachedReadyForCurrentTrack &&
+                    mediaController?.currentMediaItem?.mediaId == failedTrack.id
+                ) {
+                    (mediaController?.currentPosition ?: 0L).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
                 repository.invalidateCachedStream(failedTrack.id)
                 if (currentSource != StreamSource.UNKNOWN && currentSource != StreamSource.LOCAL_CACHE) {
                     if (failedTrackId != failedTrack.id) {
@@ -199,13 +224,14 @@ class PlaybackManager(
                         failedSourcesForTrack.clear()
                     }
                     failedSourcesForTrack.add(currentSource)
-                    // Seamless automatic failover to another working music service (up to 2 fallbacks)
-                    if (failedSourcesForTrack.size <= 2) {
+                    // Seamless automatic failover to another working music service (at most 1 retry)
+                    if (failedSourcesForTrack.size <= 1) {
                         loadAndPlayTrack(
                             track = failedTrack,
                             autoPlay = true,
                             excludedSources = failedSourcesForTrack.toSet(),
-                            skipOutgoingFadeOut = true
+                            skipOutgoingFadeOut = true,
+                            initialSeekMs = resumePosMs
                         )
                         return
                     }
@@ -452,6 +478,7 @@ class PlaybackManager(
 
         prefetchJob?.cancel()
         prefetchJob = scope.launch(Dispatchers.IO) {
+            delay(350L)
             runCatching {
                 repository.prefetchStreams(
                     tracks = candidates,
@@ -618,10 +645,20 @@ class PlaybackManager(
     private var seekHoldUntilMs = 0L
     private var seekHoldPosMs = 0L
 
+    @Volatile
+    private var pendingSeekAfterReadyMs: Long? = null
+
     fun seekTo(positionMs: Long) {
-        val clamped = positionMs.coerceAtLeast(0L)
+        val realDur = mediaController?.duration?.takeIf { it > 0L }
+            ?: _state.value.durationMs.takeIf { it > 0L }
+        val clamped = if (realDur != null && realDur > 1_200L) {
+            positionMs.coerceIn(0L, realDur - 350L)
+        } else {
+            positionMs.coerceAtLeast(0L)
+        }
         seekHoldPosMs = clamped
         seekHoldUntilMs = System.currentTimeMillis() + 650L
+        pendingSeekAfterReadyMs = null
         endCrossfadeTriggeredForTrackId = null
         cancelVolumeFadeAndRestore()
         mediaController?.seekTo(clamped)
@@ -844,7 +881,8 @@ class PlaybackManager(
         autoPlay: Boolean,
         excludedSources: Set<StreamSource> = emptySet(),
         incomingFadeInMs: Long = 0L,
-        skipOutgoingFadeOut: Boolean = false
+        skipOutgoingFadeOut: Boolean = false,
+        initialSeekMs: Long = 0L
     ) {
         val existingController = mediaController
         val myGen = ++loadGeneration
@@ -854,7 +892,11 @@ class PlaybackManager(
         isTransitioningTrack = true
         expectedMediaId = track.id
         endCrossfadeTriggeredForTrackId = null
-        _positionMs.value = 0L
+        seekHoldUntilMs = 0L
+        seekHoldPosMs = 0L
+        val targetStartPosMs = initialSeekMs.takeIf { it > 1_000L } ?: 0L
+        pendingSeekAfterReadyMs = targetStartPosMs.takeIf { it > 0L }
+        _positionMs.value = targetStartPosMs
 
         if (excludedSources.isEmpty()) {
             failedTrackId = track.id
@@ -867,22 +909,24 @@ class PlaybackManager(
         videoCanvasJob?.cancel()
         volumeFadeJob?.cancel()
 
-        // TRUE 0ms FAST-PATH: check if track is already downloaded on disk OR already resolved in cache!
-        val instantLocalStream = repository.getInstantLocalStreamIfReady(track)
+        // TRUE 0ms FAST-PATH: only skip download if an already-complete local file exists on disk!
+        val instantLocalStream = if (excludedSources.isEmpty()) {
+            repository.getInstantLocalStreamIfReady(track)
+        } else {
+            null
+        }
         val instantStream = instantLocalStream
-            ?: if (excludedSources.isEmpty()) repository.getInstantCachedStream(track.id) else null
 
         val cfMs = crossfadeDurationMs
         val isAutoCrossfade = skipOutgoingFadeOut && incomingFadeInMs > 0L
         val wasAudiblyPlaying = existingController != null && existingController.isPlaying && (isAutoCrossfade || instantStream != null)
         if (!isAutoCrossfade && instantStream == null && existingController != null) {
-            // Stop outgoing song immediately when switching to an online track that needs resolving
+            // Stop outgoing song immediately when switching to an online track that needs downloading
             existingController.pause()
         }
         val fadeOutMs = when {
             !wasAudiblyPlaying -> 0L
             instantLocalStream != null -> if (cfMs > 0L) 110L else 0L
-            instantStream != null -> if (cfMs > 0L) 160L else 80L
             else -> 0L
         }
 
@@ -896,7 +940,7 @@ class PlaybackManager(
 
         _state.update {
             it.copy(
-                // NEVER show "Подбираем поток" when local offline file or warm stream is already ready!
+                // Show loading while downloading the full track, NEVER when complete local cache exists
                 isResolvingStream = instantStream == null,
                 isPlaying = if (!isAutoCrossfade && instantStream == null) false else it.isPlaying,
                 isBuffering = false,
@@ -907,10 +951,7 @@ class PlaybackManager(
             )
         }
 
-        // Proactively start smart prefetching for upcoming tracks (stream + ~384KB buffer + lyrics)
-        prefetchUpcomingTracks()
-
-        // Smoothly fade out outgoing track in parallel with resolving the new stream
+        // Smoothly fade out outgoing track in parallel with resolving the new track
         val fadeOutJob: Job? = if (fadeOutMs > 0L && existingController != null) {
             scope.launch {
                 val startVol = existingController.volume.coerceIn(0.05f, 1f)
@@ -930,7 +971,7 @@ class PlaybackManager(
             val result = if (instantStream != null) {
                 Result.success(instantStream)
             } else {
-                repository.resolveStreamForTrack(track, excludedSources = excludedSources)
+                repository.resolveAndStreamWithLocalCache(track, excludedSources = excludedSources)
             }
             if (myGen != loadGeneration) return@launch
 
@@ -977,7 +1018,7 @@ class PlaybackManager(
                 pendingFadeInMs = desiredFadeInMs
                 controller.volume = if (desiredFadeInMs > 0L) 0.02f else 1f
                 controller.setPlaybackSpeed(_state.value.playbackSpeed)
-                controller.setMediaItem(mediaItem)
+                controller.setMediaItem(mediaItem, targetStartPosMs)
                 controller.prepare()
                 isTransitioningTrack = false
 
@@ -1284,9 +1325,12 @@ class PlaybackManager(
                     ?: palette.mutedSwatch
                     ?: secondarySwatch
 
-                val primaryColor = primarySwatch?.rgb?.let { Color(it) } ?: return@runCatching null
-                val secondaryColor = secondarySwatch?.rgb?.let { Color(it) } ?: primaryColor
-                val surfaceColor = surfaceSwatch?.rgb?.let { Color(it) } ?: secondaryColor
+                val primaryColor = primarySwatch?.rgb?.let { liftDarkCoverColor(Color(it)) }
+                    ?: return@runCatching null
+                val secondaryColor = secondarySwatch?.rgb?.let { liftDarkCoverColor(Color(it)) }
+                    ?: primaryColor
+                val surfaceColor = surfaceSwatch?.rgb?.let { liftDarkCoverColor(Color(it), minLightness = 0.22f) }
+                    ?: secondaryColor
 
                 ArtworkPaletteColors(
                     primaryGlow = primaryColor,
@@ -1310,5 +1354,24 @@ class PlaybackManager(
                 }
             }
         }
+    }
+
+    private fun liftDarkCoverColor(color: Color, minLightness: Float = 0.30f): Color {
+        if (color.luminance() >= 0.08f) return color
+        val argb = android.graphics.Color.argb(
+            (color.alpha * 255f).toInt().coerceIn(0, 255),
+            (color.red * 255f).toInt().coerceIn(0, 255),
+            (color.green * 255f).toInt().coerceIn(0, 255),
+            (color.blue * 255f).toInt().coerceIn(0, 255)
+        )
+        val hsl = FloatArray(3)
+        ColorUtils.colorToHSL(argb, hsl)
+        if (hsl[2] < minLightness) {
+            hsl[2] = minLightness
+        }
+        if (hsl[1] in 0.02f..0.24f) {
+            hsl[1] = 0.28f
+        }
+        return Color(ColorUtils.HSLToColor(hsl))
     }
 }

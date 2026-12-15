@@ -187,16 +187,27 @@ fun Modifier.qwstursGlassSurface(
 ): Modifier = composed {
     val surfaceStyle = LocalSurfaceStyle.current
     val ecoMode = LocalEcoMode.current
+    val useCoverColor = LocalUseCoverColorEverywhere.current
     val scheme = MaterialTheme.colorScheme
     val tint = accentTint ?: scheme.primary
 
     when {
         surfaceStyle == SurfaceStyle.AMOLED -> {
-            val fill = if (elevated) AmoledSurfaceElevated else AmoledSurface
+            val baseFill = if (elevated) AmoledSurfaceElevated else AmoledSurface
+            val fill = if (useCoverColor) {
+                lerp(baseFill, tint, if (elevated) 0.14f else 0.09f)
+            } else {
+                baseFill
+            }
+            val borderColor = if (useCoverColor) {
+                lerp(HairlineWhite, tint, 0.35f).copy(alpha = 0.22f)
+            } else {
+                HairlineWhite.copy(alpha = 0.14f)
+            }
             this
                 .clip(shape)
                 .background(fill, shape)
-                .border(0.75.dp, HairlineWhite.copy(alpha = 0.14f), shape)
+                .border(0.75.dp, borderColor, shape)
         }
 
         surfaceStyle == SurfaceStyle.LIQUID_GLASS && !ecoMode -> {
@@ -366,11 +377,31 @@ fun QwstursTheme(
     }
 
     val isPureAmoled = surfaceStyle == SurfaceStyle.AMOLED || themePreset == ThemePreset.AMOLED_PURE
-    val bgColor = if (useCoverColorEverywhere && !isPureAmoled) lerp(baseBg, animatedSurfaceTint, 0.14f) else baseBg
-    val surfaceLow = if (useCoverColorEverywhere && !isPureAmoled) lerp(baseSurfaceLow, animatedSurfaceTint, 0.18f) else baseSurfaceLow
-    val surfaceMed = if (useCoverColorEverywhere) lerp(baseSurfaceMed, animatedSurfaceTint, if (isPureAmoled) 0.12f else 0.22f) else baseSurfaceMed
-    val surfaceHigh = if (useCoverColorEverywhere) lerp(baseSurfaceHigh, animatedPrimary, if (isPureAmoled) 0.10f else 0.16f) else baseSurfaceHigh
-    val surfaceHighest = if (useCoverColorEverywhere) lerp(baseSurfaceHighest, animatedPrimary, 0.20f) else baseSurfaceHighest
+    val bgColor = if (useCoverColorEverywhere) {
+        lerp(baseBg, animatedSurfaceTint, if (isPureAmoled) 0.08f else 0.16f)
+    } else {
+        baseBg
+    }
+    val surfaceLow = if (useCoverColorEverywhere) {
+        lerp(baseSurfaceLow, animatedSurfaceTint, if (isPureAmoled) 0.12f else 0.21f)
+    } else {
+        baseSurfaceLow
+    }
+    val surfaceMed = if (useCoverColorEverywhere) {
+        lerp(baseSurfaceMed, animatedSurfaceTint, if (isPureAmoled) 0.18f else 0.24f)
+    } else {
+        baseSurfaceMed
+    }
+    val surfaceHigh = if (useCoverColorEverywhere) {
+        lerp(baseSurfaceHigh, animatedPrimary, if (isPureAmoled) 0.15f else 0.19f)
+    } else {
+        baseSurfaceHigh
+    }
+    val surfaceHighest = if (useCoverColorEverywhere) {
+        lerp(baseSurfaceHighest, animatedPrimary, if (isPureAmoled) 0.20f else 0.24f)
+    } else {
+        baseSurfaceHighest
+    }
 
     val onPrimaryColor = if (resolvedAccent.luminance() > 0.42f) Color(0xFF0A0C10) else Color(0xFFF8FAFC)
     val primaryContainerColor = lerp(surfaceMed, resolvedAccent, 0.24f)
