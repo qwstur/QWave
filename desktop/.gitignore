@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+*.deb
+*.AppImage
+*.tar.gz
+*.zip
+*.log
+npm-debug.log*
+.env
+.env.*
+plan.md
+.DS_Store
+Thumbs.db

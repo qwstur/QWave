@@ -1,0 +1,275 @@
+'use strict';
+
+const WEB_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+
+const INNERTUBE_PROFILES = [
+  {
+    name: 'IOS',
+    version: '20.10.4',
+    clientId: '5',
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    clientFields: {
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82'
+    }
+  },
+  {
+    name: 'ANDROID',
+    version: '20.10.38',
+    clientId: '3',
+    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; ru_RU) gzip',
+    clientFields: {
+      deviceMake: 'Google',
+      deviceModel: 'Pixel 8',
+      osName: 'Android',
+      osVersion: '14'
+    }
+  }
+];
+
+function extractRunsText(node) {
+  if (!node) return '';
+  if (typeof node.simpleText === 'string') return node.simpleText.trim();
+  if (Array.isArray(node.runs)) {
+    return node.runs.map(r => r?.text || '').join('').trim();
+  }
+  return '';
+}
+
+function parseDurationTextMs(text) {
+  const m = String(text || '').trim().match(/^(?:(\d+):)?(\d{1,2}):(\d{2})$/);
+  if (!m) return 0;
+  const h = Number(m[1] || 0);
+  const min = Number(m[2] || 0);
+  const sec = Number(m[3] || 0);
+  return ((h * 3600) + (min * 60) + sec) * 1000;
+}
+
+function collectMusicItems(node, out, limit) {
+  if (!node || out.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (out.length >= limit) break;
+      collectMusicItems(item, out, limit);
+    }
+    return;
+  }
+  if (typeof node !== 'object') return;
+  if (node.musicResponsiveListItemRenderer) {
+    const r = node.musicResponsiveListItemRenderer;
+    const vid = r?.playlistItemData?.videoId
+      || r?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId;
+    const cols = r?.flexColumns || [];
+    const title = extractRunsText(cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text);
+    if (vid && title) {
+      const subRuns = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+      const parts = subRuns.map(x => String(x?.text || '').trim()).filter(t => t && t !== '•' && t !== '·' && !/^(?:Трек|Song|Видео|Video)$/i.test(t));
+      const durPart = [...parts].reverse().find(p => /^(?:\d+:)?\d{1,2}:\d{2}$/.test(p));
+      const artist = parts.filter(p => p !== durPart)[0] || '';
+      out.push({
+        videoId: vid,
+        title,
+        artist,
+        durationMs: parseDurationTextMs(durPart)
+      });
+    }
+    if (out.length >= limit) return;
+  }
+  for (const val of Object.values(node)) {
+    if (out.length >= limit) break;
+    if (val && typeof val === 'object') collectMusicItems(val, out, limit);
+  }
+}
+
+function collectVideoItems(node, out, limit) {
+  if (!node || out.length >= limit) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      if (out.length >= limit) break;
+      collectVideoItems(item, out, limit);
+    }
+    return;
+  }
+  if (typeof node !== 'object') return;
+  if (node.videoRenderer) {
+    const vr = node.videoRenderer;
+    const vid = vr?.videoId;
+    const title = extractRunsText(vr?.title);
+    if (vid && title) {
+      const artist = extractRunsText(vr?.ownerText) || extractRunsText(vr?.longBylineText) || '';
+      const durText = extractRunsText(vr?.lengthText);
+      out.push({
+        videoId: vid,
+        title,
+        artist,
+        durationMs: parseDurationTextMs(durText)
+      });
+    }
+    if (out.length >= limit) return;
+  }
+  for (const val of Object.values(node)) {
+    if (out.length >= limit) break;
+    if (val && typeof val === 'object') collectVideoItems(val, out, limit);
+  }
+}
+
+class YtInnerTubeClient {
+  constructor(fetchWithTimeoutFn, scoreCandidateFn) {
+    this.fetchWithTimeout = fetchWithTimeoutFn;
+    this.scoreCandidate = scoreCandidateFn;
+    this.verifiedIdCache = new Map(); // normKey -> { videoId, ts }
+  }
+
+  getCachedVideoId(key) {
+    const hit = this.verifiedIdCache.get(key);
+    if (hit && Date.now() - hit.ts < 6 * 3600_000) return hit.videoId;
+    return null;
+  }
+
+  setCachedVideoId(key, videoId) {
+    if (!key || !videoId) return;
+    if (this.verifiedIdCache.size > 400) {
+      const first = this.verifiedIdCache.keys().next().value;
+      this.verifiedIdCache.delete(first);
+    }
+    this.verifiedIdCache.set(key, { videoId, ts: Date.now() });
+  }
+
+  async findBestVideoId(artist, title, cleanA, cleanT, durationMs) {
+    const cacheKey = `${cleanA.toLowerCase()}|${cleanT.toLowerCase()}|${Math.round((Number(durationMs) || 0) / 5000)}`;
+    const cached = this.getCachedVideoId(cacheKey);
+    if (cached) return cached;
+
+    const query = [cleanA, cleanT].filter(Boolean).join(' ').trim();
+    if (!query) return null;
+
+    const musicSearch = this.fetchWithTimeout('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      headers: {
+        'User-Agent': WEB_UA,
+        Origin: 'https://music.youtube.com',
+        Referer: 'https://music.youtube.com/',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        query,
+        params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
+        context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
+      })
+    }, 3600)
+      .then(r => (r.ok ? r.json() : null))
+      .then(j => {
+        const list = [];
+        if (j) collectMusicItems(j, list, 8);
+        return list;
+      })
+      .catch(() => []);
+
+    const webSearch = this.fetchWithTimeout('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'User-Agent': WEB_UA, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query,
+        context: { client: { clientName: 'WEB', clientVersion: '2.20250310.01.00', hl: 'ru', gl: 'RU' } }
+      })
+    }, 3600)
+      .then(r => (r.ok ? r.json() : null))
+      .then(j => {
+        const list = [];
+        if (j) collectVideoItems(j, list, 8);
+        return list;
+      })
+      .catch(() => []);
+
+    const [mHits, wHits] = await Promise.all([musicSearch, webSearch]);
+    const all = [...mHits, ...wHits];
+    let bestVid = null;
+    let bestScore = 0;
+    for (const c of all) {
+      if (c.durationMs > 0 && c.durationMs < 45_000 && (!durationMs || durationMs >= 55_000)) continue;
+      const sc = this.scoreCandidate(c.title, c.artist, c.durationMs, title, cleanT, cleanA, durationMs);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestVid = c.videoId;
+      }
+    }
+    if (bestScore >= 40 && bestVid) {
+      this.setCachedVideoId(cacheKey, bestVid);
+      return bestVid;
+    }
+    return null;
+  }
+
+  async resolvePlayerStream(videoId, durationMs = 0) {
+    if (!videoId) return null;
+    const tasks = INNERTUBE_PROFILES.map(async (p) => {
+      try {
+        const resp = await this.fetchWithTimeout('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'User-Agent': p.ua,
+            'X-YouTube-Client-Name': p.clientId,
+            'X-YouTube-Client-Version': p.version,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+            context: { client: { clientName: p.name, clientVersion: p.version, hl: 'ru', gl: 'RU', ...p.clientFields } }
+          })
+        }, 4200);
+        if (!resp.ok) return null;
+        const json = await resp.json();
+        if (json?.playabilityStatus?.status !== 'OK') return null;
+        const durSec = Number(json?.videoDetails?.lengthSeconds || 0);
+        if (durSec > 0 && durSec < 45 && (!durationMs || durationMs >= 55_000)) return null;
+        const formats = json?.streamingData?.adaptiveFormats || [];
+        const candidates = formats
+          .filter(f => f?.url && String(f.mimeType || '').startsWith('audio/') && !String(f.url).includes('.m3u8'))
+          .sort((a, b) => {
+            const aM4a = String(a.mimeType || '').includes('mp4a') ? 1 : 0;
+            const bM4a = String(b.mimeType || '').includes('mp4a') ? 1 : 0;
+            if (aM4a !== bM4a) return bM4a - aM4a;
+            return (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0);
+          });
+        const best = candidates[0];
+        if (!best?.url) return null;
+        return {
+          audioUrl: best.url,
+          source: 'INNERTUBE',
+          sourceLabel: 'YouTube Music',
+          mimeType: String(best.mimeType || 'audio/mp4').split(';')[0],
+          headers: { 'User-Agent': p.ua },
+          youtubeVideoId: videoId
+        };
+      } catch (_) {
+        return null;
+      }
+    });
+
+    return new Promise((resolve) => {
+      let rem = tasks.length;
+      let settled = false;
+      for (const pr of tasks) {
+        pr.then((res) => {
+          rem--;
+          if (settled) return;
+          if (res?.audioUrl) {
+            settled = true;
+            resolve(res);
+          } else if (rem === 0) {
+            resolve(null);
+          }
+        }).catch(() => {
+          rem--;
+          if (!settled && rem === 0) resolve(null);
+        });
+      }
+    });
+  }
+}
+
+module.exports = { YtInnerTubeClient };
