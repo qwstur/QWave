@@ -812,13 +812,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         waveJob?.cancel()
         waveJob = viewModelScope.launch {
             _homeState.update { it.copy(isWaveLoading = true) }
-            val result = repository.buildWaveQueue(tuning)
-            result.onSuccess { tracks ->
-                _homeState.update { it.copy(isWaveLoading = false, isWaveQueueActive = true) }
-                playbackManager.playQueue(tracks, 0)
-            }.onFailure { err ->
-                _homeState.update { it.copy(isWaveLoading = false) }
-                showMessage(err.message ?: "Не удалось пересобрать «Мою волну»")
+            repository.buildWaveQueueProgressive(tuning).collect { result ->
+                result.onSuccess { batch ->
+                    if (batch.isInitial) {
+                        _homeState.update { it.copy(isWaveLoading = false, isWaveQueueActive = true) }
+                        playbackManager.playQueue(batch.tracks, 0)
+                    } else if (_homeState.value.isWaveQueueActive) {
+                        playbackManager.appendToQueue(batch.tracks)
+                    }
+                }.onFailure { err ->
+                    _homeState.update { it.copy(isWaveLoading = false) }
+                    showMessage(err.message ?: "Не удалось пересобрать «Мою волну»")
+                }
             }
         }
     }

@@ -478,7 +478,6 @@ class PlaybackManager(
 
         prefetchJob?.cancel()
         prefetchJob = scope.launch(Dispatchers.IO) {
-            delay(350L)
             runCatching {
                 repository.prefetchStreams(
                     tracks = candidates,
@@ -909,9 +908,9 @@ class PlaybackManager(
         videoCanvasJob?.cancel()
         volumeFadeJob?.cancel()
 
-        // TRUE 0ms FAST-PATH: only skip download if an already-complete local file exists on disk!
+        // TRUE 0ms FAST-PATH: local file OR complete stream cache OR active progressive session (>= 64 KB ready)
         val instantLocalStream = if (excludedSources.isEmpty()) {
-            repository.getInstantLocalStreamIfReady(track)
+            repository.getInstantPlayableStreamIfReady(track)
         } else {
             null
         }
@@ -1045,6 +1044,9 @@ class PlaybackManager(
                         unavailableTracks = it.unavailableTracks - track.id
                     )
                 }
+
+                // Immediately kick off multithreaded next-3-track preload as soon as current stream starts preparing
+                prefetchUpcomingTracks()
 
                 // Load Video Canvas asynchronously AFTER audio has already started (never blocks offline/online start!)
                 if (stream.videoCanvasUrl == null && !ecoModeEnabled) {

@@ -91,9 +91,17 @@ data class ProgressiveSearchUpdate(
     val error: String? = null
 )
 
+data class WaveBatch(
+    val tracks: List<Track>,
+    val isInitial: Boolean
+)
+
 class ProgressiveStreamSession(
     val key: String,
+    val trackId: String,
     var partFile: File,
+    val source: StreamSource,
+    val mimeType: String?,
     val createdAtMs: Long = System.currentTimeMillis()
 ) {
     val lock: Object = Object()
@@ -264,6 +272,42 @@ class MusicRepository(
             }
         }
         return findCompleteCachedAudioStream(track)
+    }
+
+    /**
+     * Synchronous 0ms check returning either a finished local cache file OR an in-flight
+     * prefetched ProgressiveStreamSession that has already buffered >= PROGRESSIVE_START_BYTES.
+     */
+    fun getInstantPlayableStreamIfReady(track: Track): ResolvedStream? {
+        getInstantLocalStreamIfReady(track)?.let { return it }
+        for (session in activeProgressiveSessions.values) {
+            if (session.trackId != track.id || session.failure != null) continue
+            synchronized(session.lock) {
+                val done = session.completedFile?.takeIf { it.exists() }
+                if (done != null) {
+                    return ResolvedStream(
+                        audioUrl = done.toURI().toString(),
+                        videoCanvasUrl = null,
+                        source = session.source,
+                        youtubeVideoId = track.youtubeVideoId,
+                        mimeType = session.mimeType
+                    )
+                }
+                if (!session.isFinished &&
+                    session.bytesWritten >= PROGRESSIVE_START_BYTES &&
+                    session.partFile.exists()
+                ) {
+                    return ResolvedStream(
+                        audioUrl = "qwsturs-cache://${session.key}",
+                        videoCanvasUrl = null,
+                        source = session.source,
+                        youtubeVideoId = track.youtubeVideoId,
+                        mimeType = session.mimeType
+                    )
+                }
+            }
+        }
+        return null
     }
 
     /**
@@ -566,8 +610,24 @@ class MusicRepository(
         if (!forceRefresh) {
             activeProgressiveSessions[dedupKey]?.let { existing ->
                 if (existing.failure == null) {
-                    existing.completedFile?.takeIf { it.exists() }?.let { doneFile ->
-                        findCompleteCachedAudioStream(track)?.let { return@withContext Result.success(it) }
+                    synchronized(existing.lock) {
+                        existing.completedFile?.takeIf { it.exists() }?.let { doneFile ->
+                            findCompleteCachedAudioStream(track)?.let { return@withContext Result.success(it) }
+                        }
+                        if (!existing.isFinished &&
+                            existing.bytesWritten >= PROGRESSIVE_START_BYTES &&
+                            existing.partFile.exists()
+                        ) {
+                            return@withContext Result.success(
+                                ResolvedStream(
+                                    audioUrl = "qwsturs-cache://${existing.key}",
+                                    videoCanvasUrl = null,
+                                    source = existing.source,
+                                    youtubeVideoId = track.youtubeVideoId,
+                                    mimeType = existing.mimeType
+                                )
+                            )
+                        }
                     }
                     inFlightProgressiveReady[dedupKey]?.let { readyDef ->
                         if (readyDef.isActive || readyDef.isCompleted) {
@@ -584,6 +644,10 @@ class MusicRepository(
 
         val readyDeferred = CompletableDeferred<Result<ResolvedStream>>()
         if (!forceRefresh) {
+            val existingDef = inFlightProgressiveReady.putIfAbsent(dedupKey, readyDeferred)
+            if (existingDef != null && existingDef.isActive) {
+                return@withContext existingDef.await()
+            }
             inFlightProgressiveReady[dedupKey] = readyDeferred
         }
 
@@ -668,7 +732,13 @@ class MusicRepository(
                                     )
                                     shouldTryNextCandidate = true
                                 } else {
-                                    val session = ProgressiveStreamSession(sessionKey, partFile).apply {
+                                    val session = ProgressiveStreamSession(
+                                        key = sessionKey,
+                                        trackId = track.id,
+                                        partFile = partFile,
+                                        source = candidate.source,
+                                        mimeType = mime
+                                    ).apply {
                                         expectedTotalBytes = expectedLen
                                     }
                                     progressiveSessionsByKey[sessionKey] = session
@@ -957,8 +1027,9 @@ class MusicRepository(
 
     /**
      * Full smart prefetch for an upcoming queue track:
-     * 1) Resolves and downloads the complete track into stream_tracks_cache so Next skips start in 0ms
-     * 2) Prefetches lyrics into Room lyrics_cache so Lyrics view opens instantaneously!
+     * 1) Uses unified progressive cache (`resolveAndStreamWithLocalCache`) so even skipping after 2-3s
+     *    reuses the live buffered `qwsturs-cache://` session in 0ms while finishing to disk in background.
+     * 2) Prefetches lyrics into Room lyrics_cache in parallel.
      */
     suspend fun prefetchTrackFully(
         track: Track,
@@ -970,18 +1041,6 @@ class MusicRepository(
         if (currentSettings.offlineModeOnly || !isNetworkAvailable()) return@withContext
 
         coroutineScope {
-            // A. Full audio download into stream_tracks_cache
-            launch {
-                val localHit = findLocalDownloadedStream(track)
-                if (localHit != null) return@launch
-                if (warmAudioBytes) {
-                    resolveAndDownloadFullTrackToCache(track)
-                } else {
-                    resolveStreamForTrack(track, progressiveOnly = true)
-                }
-            }
-
-            // B. Lyrics Prefetch into Room cache
             if (prefetchLyrics) {
                 launch {
                     val cachedLyrics = dao.getLyricsCache(track.id)
@@ -989,6 +1048,13 @@ class MusicRepository(
                         runCatching { getOrFetchLyrics(track, forceRefresh = false) }
                     }
                 }
+            }
+            val localHit = findLocalDownloadedStream(track)
+            if (localHit != null) return@coroutineScope
+            if (warmAudioBytes) {
+                resolveAndStreamWithLocalCache(track)
+            } else {
+                resolveStreamForTrack(track, progressiveOnly = true)
             }
         }
     }
@@ -1000,15 +1066,42 @@ class MusicRepository(
     suspend fun prefetchStreams(tracks: List<Track>, warmAudioBytes: Boolean = true, prefetchLyrics: Boolean = true) {
         if (tracks.isEmpty()) return
         val distinct = tracks.distinctBy { it.id }.take(3)
+        val firstReady = CompletableDeferred<Unit>()
         coroutineScope {
             distinct.forEachIndexed { idx, track ->
                 launch(Dispatchers.IO) {
                     runCatching {
-                        prefetchTrackFully(
-                            track = track,
-                            warmAudioBytes = warmAudioBytes,
-                            prefetchLyrics = prefetchLyrics && idx < 3
-                        )
+                        if (idx == 0) {
+                            try {
+                                prefetchTrackFully(
+                                    track = track,
+                                    warmAudioBytes = warmAudioBytes,
+                                    prefetchLyrics = prefetchLyrics
+                                )
+                            } finally {
+                                firstReady.complete(Unit)
+                            }
+                        } else {
+                            // Resolve CDN stream URL + lyrics immediately in parallel,
+                            // then start full progressive caching right after Track+1 clears 64 KB!
+                            val metaDef = async {
+                                resolveStreamForTrack(track, progressiveOnly = true)
+                            }
+                            val lyricsJob = if (prefetchLyrics && idx < 3) {
+                                launch {
+                                    val cachedLyrics = dao.getLyricsCache(track.id)
+                                    if (cachedLyrics == null || !cachedLyrics.toDomain().hasAnyLyrics) {
+                                        runCatching { getOrFetchLyrics(track, forceRefresh = false) }
+                                    }
+                                }
+                            } else null
+                            metaDef.await()
+                            if (warmAudioBytes) {
+                                withTimeoutOrNull(650L) { firstReady.await() }
+                                resolveAndStreamWithLocalCache(track)
+                            }
+                            lyricsJob?.join()
+                        }
                     }
                 }
             }
@@ -1509,42 +1602,42 @@ class MusicRepository(
 
         val providerTasks: List<SearchTaskSpec> = buildList {
             if (!token.isNullOrBlank() && isSearchSourceReady("YANDEX")) {
-                add(SearchTaskSpec(0, "YANDEX", 2_300L) {
+                add(SearchTaskSpec(0, "YANDEX", 1_850L) {
                     yandexClient.searchTracks(token, trimmed).getOrThrow()
                 })
             }
             if (isSearchSourceReady("HITMO")) {
-                add(SearchTaskSpec(1, "HITMO", 2_300L) {
+                add(SearchTaskSpec(1, "HITMO", 1_850L) {
                     multiSourceClient.searchHitmoTracks(trimmed, limit = 12)
                 })
             }
             if (isSearchSourceReady("INNERTUBE")) {
-                add(SearchTaskSpec(2, "INNERTUBE", 2_300L) {
+                add(SearchTaskSpec(2, "INNERTUBE", 1_850L) {
                     val yt = innerTubeClient.searchMusicTracks(trimmed, limit = 18).getOrThrow()
                     if (yt.isNotEmpty()) youtubeReturnedAny.set(true)
                     yt
                 })
             }
             if (isSearchSourceReady("SAAVN")) {
-                add(SearchTaskSpec(3, "SAAVN", 1_900L) {
+                add(SearchTaskSpec(3, "SAAVN", 1_500L) {
                     multiSourceClient.searchSaavnTracks(trimmed, limit = 8)
                 })
             }
             if (isSearchSourceReady("SOUNDCLOUD")) {
-                add(SearchTaskSpec(4, "SOUNDCLOUD", 1_900L) {
+                add(SearchTaskSpec(4, "SOUNDCLOUD", 1_500L) {
                     multiSourceClient.searchSoundCloudTracks(trimmed, limit = 10)
                 })
             }
             if (isSearchSourceReady("AUDIUS")) {
-                add(SearchTaskSpec(5, "AUDIUS", 1_900L) {
+                add(SearchTaskSpec(5, "AUDIUS", 1_500L) {
                     multiSourceClient.searchAudiusTracks(trimmed, limit = 6)
                 })
             }
             if (isSearchSourceReady("PIPED")) {
-                add(SearchTaskSpec(6, "PIPED", 1_650L) {
-                    delay(550L)
+                add(SearchTaskSpec(6, "PIPED", 1_350L) {
+                    delay(320L)
                     val primaryCount = (buckets[0]?.size ?: 0) + (buckets[1]?.size ?: 0) + (buckets[2]?.size ?: 0)
-                    if (youtubeReturnedAny.get() || primaryCount >= 4) emptyList()
+                    if (youtubeReturnedAny.get() || primaryCount >= 3) emptyList()
                     else multiSourceClient.searchPipedTracks(trimmed, limit = 12)
                 })
             }
@@ -1700,8 +1793,8 @@ class MusicRepository(
                     StreamSource.YANDEX_DIRECT !in excludedSources
                 ) {
                     add(raceScope.launch {
-                        if (currentSettings.preferUncensored) delay(700L)
-                        withTimeoutOrNull(3_600L) {
+                        if (currentSettings.preferUncensored) delay(350L)
+                        withTimeoutOrNull(2_800L) {
                             when (val yandexOutcome = yandexClient.resolveDirectStreamDetailed(
                                 token = token,
                                 yandexTrackId = latest.yandexId,
@@ -1731,12 +1824,11 @@ class MusicRepository(
                     })
                 }
 
-                // A. Hitmo MP3 (works fast in Russia & globally without VPN)
+                // A. Hitmo MP3 (works fast in Russia & globally without VPN, uncensored catalog)
                 if (StreamSource.HITMO !in excludedSources) {
                     add(raceScope.launch {
-                        if (currentSettings.preferUncensored) delay(250L)
-                        else if (isSourceOnCooldown(StreamSource.HITMO)) delay(450L)
-                        withTimeoutOrNull(3_800L) {
+                        if (isSourceOnCooldown(StreamSource.HITMO)) delay(350L)
+                        withTimeoutOrNull(2_900L) {
                             when (val res = multiSourceClient.resolveHitmoStream(latest.artist, latest.title, latest.durationMs)) {
                                 is MultiSourceStreamOutcome.Success -> submitSuccess(res.stream)
                                 is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(res.httpCode, res.reason)
@@ -1874,7 +1966,7 @@ class MusicRepository(
                 if (!winner.isCompleted) winner.complete(null)
             }
 
-            withTimeoutOrNull(4_600L) {
+            withTimeoutOrNull(3_600L) {
                 winner.await()
             }
         } finally {
@@ -2213,26 +2305,28 @@ class MusicRepository(
     }
 
     /**
-     * Builds a personalized "Моя волна" batch:
-     * - Offline mode -> shuffles local downloaded tracks.
-     * - Online -> races Yandex Rotor AND multi-source discovery (likes/history/YouTube/MultiSource/Chart)
-     *   in parallel so Wave never relies only on Rotor, starts fast, and supports endless refills via
-     *   [excludeTrackIds] and [rotorSeedTrackId].
+     * Progressive multithreaded "Моя волна" generator:
+     * - Offline / Favorite-local -> emits immediately (0ms).
+     * - Online -> launches Rotor, Yandex Search, Hitmo, Saavn, Audius, SoundCloud, InnerTube & Chart
+     *   in independent parallel coroutines and emits the initial batch as soon as >= 6 valid tracks arrive
+     *   (or after a short 1,000ms grace window), while remaining slower sources keep populating and append
+     *   extra diverse tracks seamlessly in the background.
      */
-    suspend fun buildWaveQueue(
+    fun buildWaveQueueProgressive(
         tuning: WaveTuning,
         excludeTrackIds: Set<String> = emptySet(),
         rotorSeedTrackId: String? = null
-    ): Result<List<Track>> = withContext(Dispatchers.IO) {
+    ): Flow<Result<WaveBatch>> = channelFlow {
         val currentSettings = settingsStore.settingsFlow.first()
         if (currentSettings.offlineModeOnly) {
             val allOffline = dao.getDownloadedTracks().map { it.toDomain() }
             val freshOffline = allOffline.filter { it.id !in excludeTrackIds }.ifEmpty { allOffline }.shuffled()
-            return@withContext if (freshOffline.isNotEmpty()) {
-                Result.success(freshOffline)
+            if (freshOffline.isNotEmpty()) {
+                send(Result.success(WaveBatch(freshOffline, isInitial = true)))
             } else {
-                Result.failure(IllegalStateException("В офлайн-режиме нет скачанных треков для «Моей волны»"))
+                send(Result.failure(IllegalStateException("В офлайн-режиме нет скачанных треков для «Моей волны»")))
             }
+            return@channelFlow
         }
 
         val likedRaw = dao.observeLikedTracks().first().map { it.toDomain() }
@@ -2252,7 +2346,8 @@ class MusicRepository(
             tuning.activity == null &&
             excludeTrackIds.isEmpty()
         ) {
-            return@withContext Result.success(interleaveWaveTracks(liked.shuffled()))
+            send(Result.success(WaveBatch(interleaveWaveTracks(liked.shuffled()), isInitial = true)))
+            return@channelFlow
         }
 
         val seedArtists = (liked + recent)
@@ -2289,57 +2384,6 @@ class MusicRepository(
 
         val secondarySeed = seedArtists.filterNot { it == seedArtist }.shuffled().firstOrNull()
         val token = tokenStore.getYandexToken()
-
-        val (rotorTracks, multiTracks, ytTracks, ymSearchTracks, chartTracks) = coroutineScope {
-            val rotorDef = if (!token.isNullOrBlank()) {
-                async {
-                    withTimeoutOrNull(4_500L) {
-                        yandexClient.createRotorSession(token, tuning, seedTrackId = rotorSeedTrackId)
-                            .getOrNull()?.tracks.orEmpty()
-                    }.orEmpty()
-                }
-            } else {
-                async { emptyList<Track>() }
-            }
-            val multiDef = async {
-                withTimeoutOrNull(5_000L) {
-                    multiSourceClient.searchAcrossServices(query, limitPerService = 10, includePiped = false)
-                }.orEmpty()
-            }
-            val ytQuery = if (secondarySeed != null && tuning.activity == null && tuning.mood == null) {
-                "$secondarySeed $query"
-            } else {
-                query
-            }
-            val ytDef = async {
-                withTimeoutOrNull(5_000L) {
-                    innerTubeClient.searchMusicTracks(ytQuery, limit = 16).getOrDefault(emptyList())
-                }.orEmpty()
-            }
-            val ymDef = async {
-                withTimeoutOrNull(4_500L) {
-                    yandexClient.searchTracks(token, query).getOrDefault(emptyList())
-                }.orEmpty()
-            }
-            val chartDef = async {
-                if (tuning.character == WaveCharacter.POPULAR || (liked.isEmpty() && recent.isEmpty())) {
-                    withTimeoutOrNull(4_000L) {
-                        yandexClient.fetchChartTracks(token).getOrDefault(emptyList())
-                    }.orEmpty()
-                } else emptyList()
-            }
-            WaveDiscoveryBundle(
-                rotor = rotorDef.await(),
-                multi = multiDef.await(),
-                yt = ytDef.await(),
-                ymSearch = ymDef.await(),
-                chart = chartDef.await()
-            )
-        }
-
-        val discovered = (rotorTracks + ymSearchTracks + multiTracks + ytTracks + chartTracks)
-            .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-
         val skipCooldowns = settingsStore.getWaveFeedbackCooldowns()
         val blockMadkid = currentSettings.blockMadkidEnabled
         val blockPhonk = currentSettings.blockPhonkEnabled
@@ -2352,14 +2396,17 @@ class MusicRepository(
         val likedKeySet = liked
             .map { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
             .toSet()
+
         fun isLikedTrack(t: Track): Boolean =
             t.id in likedIdSet ||
                 "${t.artist.lowercase().trim()}|${t.title.lowercase().trim()}" in likedKeySet ||
                 t.isLiked
+
         fun isOnSkipCooldown(t: Track): Boolean {
             val k = "${t.artist.lowercase().trim()}|${t.title.lowercase().trim()}"
             return (skipCooldowns[k] ?: 0L) > System.currentTimeMillis()
         }
+
         fun isAllowedWaveCandidate(t: Track): Boolean =
             t.id !in excludeTrackIds &&
                 (!tuning.excludeLiked || !isLikedTrack(t)) &&
@@ -2369,7 +2416,6 @@ class MusicRepository(
                 !isLongMixOrPodcast(t) &&
                 (t.durationMs <= 0L || t.durationMs >= 45_000L)
 
-        // Infer genre affinities from liked/recent track titles & metadata
         val genreCounts = mutableMapOf<String, Int>()
         (liked + recent).forEach { t ->
             extractGenreTags(t).forEach { g ->
@@ -2378,92 +2424,205 @@ class MusicRepository(
         }
         val topGenreHint = genreCounts.entries.sortedByDescending { it.value }.map { it.key }.shuffled().firstOrNull()
 
-        val fullDiscovered = discovered
-            .filter {
-                (it.durationMs <= 0L || it.durationMs >= 45_000L) &&
-                    !isLongMixOrPodcast(it) &&
-                    (!blockMadkid || !isBlockedMadkidTrack(it)) &&
-                    (!blockPhonk || !isBlockedPhonkTrack(it)) &&
-                    !isOnSkipCooldown(it)
-            }
-            .sortedByDescending { cand ->
-                var score = Math.random() * 4.5
-                val cTags = extractGenreTags(cand)
-                cTags.forEach { g -> score += (genreCounts[g] ?: 0) * 1.1 }
-                if (topGenreHint != null && topGenreHint in cTags) score += 2.0
-                if (airfryerMode) {
-                    val hay = "${cand.title} ${cand.artist}"
-                    if (!blockPhonk && AIRFRYER_BOOST_REGEX.containsMatchIn(hay)) score += 5.0
-                    else if (Regex("\\b(remix|bass|house|dnb|dance|electronic|аэрогриль)\\b", RegexOption.IGNORE_CASE).containsMatchIn(hay)) score += 5.0
+        fun rankAndBuildWaveTracks(
+            rotorTracks: List<Track>,
+            otherTracks: List<Track>,
+            allowFallbackToKnown: Boolean
+        ): List<Track> {
+            val discovered = (rotorTracks + otherTracks)
+                .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
+
+            val fullDiscovered = discovered
+                .filter {
+                    (it.durationMs <= 0L || it.durationMs >= 45_000L) &&
+                        !isLongMixOrPodcast(it) &&
+                        (!blockMadkid || !isBlockedMadkidTrack(it)) &&
+                        (!blockPhonk || !isBlockedPhonkTrack(it)) &&
+                        !isOnSkipCooldown(it)
                 }
-                score
+                .sortedByDescending { cand ->
+                    var score = Math.random() * 4.5
+                    val cTags = extractGenreTags(cand)
+                    cTags.forEach { g -> score += (genreCounts[g] ?: 0) * 1.1 }
+                    if (topGenreHint != null && topGenreHint in cTags) score += 2.0
+                    if (airfryerMode) {
+                        val hay = "${cand.title} ${cand.artist}"
+                        if (!blockPhonk && AIRFRYER_BOOST_REGEX.containsMatchIn(hay)) score += 5.0
+                        else if (Regex("\\b(remix|bass|house|dnb|dance|electronic|аэрогриль)\\b", RegexOption.IGNORE_CASE).containsMatchIn(hay)) score += 5.0
+                    }
+                    score
+                }
+                .let { list ->
+                    val perArtist = mutableMapOf<String, Int>()
+                    list.filter { t ->
+                        val art = t.artist.split(",", "&", "feat.", "ft.").firstOrNull()?.trim()?.lowercase().orEmpty()
+                        val cnt = perArtist[art] ?: 0
+                        if (art.isNotBlank() && cnt >= 2) false
+                        else {
+                            if (art.isNotBlank()) perArtist[art] = cnt + 1
+                            true
+                        }
+                    }
+                }
+
+            val rotorAccepted = rotorTracks.filter { isAllowedWaveCandidate(it) }
+            val combined = when (tuning.character) {
+                WaveCharacter.FAVORITE -> if (tuning.excludeLiked) {
+                    (rotorAccepted + fullDiscovered)
+                } else {
+                    (liked.shuffled().take(8) + rotorAccepted + fullDiscovered)
+                }
+                WaveCharacter.DISCOVER -> {
+                    val unseen = fullDiscovered.filter {
+                        "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" !in knownKeys
+                    }
+                    if (unseen.isNotEmpty()) (rotorAccepted + unseen) else (rotorAccepted + fullDiscovered)
+                }
+                WaveCharacter.SHAKE_UP -> (rotorAccepted + fullDiscovered.shuffled() + recent.shuffled().take(4))
+                else -> {
+                    val favoriteSparks = if (excludeTrackIds.isEmpty() && !tuning.excludeLiked) liked.shuffled().take(3) else emptyList()
+                    (rotorAccepted + fullDiscovered + favoriteSparks)
+                }
             }
-            .let { list ->
-                // Cap at 2 tracks per artist per wave batch for maximum artist diversity
-                val perArtist = mutableMapOf<String, Int>()
-                list.filter { t ->
-                    val art = t.artist.split(",", "&", "feat.", "ft.").firstOrNull()?.trim()?.lowercase().orEmpty()
-                    val cnt = perArtist[art] ?: 0
-                    if (art.isNotBlank() && cnt >= 2) false
-                    else {
-                        if (art.isNotBlank()) perArtist[art] = cnt + 1
-                        true
+                .distinctBy { it.id }
+                .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
+
+            val filtered = combined.filter { isAllowedWaveCandidate(it) }
+            val pool = when {
+                filtered.isNotEmpty() -> filtered
+                !allowFallbackToKnown -> emptyList()
+                combined.isNotEmpty() && !tuning.excludeLiked -> combined.filter {
+                    (!blockMadkid || !isBlockedMadkidTrack(it)) && (!blockPhonk || !isBlockedPhonkTrack(it))
+                }
+                !tuning.excludeLiked && (liked.isNotEmpty() || recent.isNotEmpty()) -> (liked + recent).filter {
+                    (!blockMadkid || !isBlockedMadkidTrack(it)) && (!blockPhonk || !isBlockedPhonkTrack(it))
+                }.distinctBy { it.id }.shuffled()
+                else -> recent.filterNot {
+                    isLikedTrack(it) || (blockMadkid && isBlockedMadkidTrack(it)) || (blockPhonk && isBlockedPhonkTrack(it))
+                }.distinctBy { it.id }.shuffled()
+            }
+            return if (pool.isNotEmpty()) interleaveWaveTracks(pool).take(28) else emptyList()
+        }
+
+        val ytQuery = if (secondarySeed != null && tuning.activity == null && tuning.mood == null) {
+            "$secondarySeed $query"
+        } else {
+            query
+        }
+
+        val buckets = ConcurrentHashMap<Int, List<Track>>()
+        val remainingTasks = AtomicInteger(0)
+        val initialEmitted = AtomicBoolean(false)
+        val emittedIds = ConcurrentHashMap.newKeySet<String>()
+        val emitMutex = kotlinx.coroutines.sync.Mutex()
+
+        suspend fun tryEmitWaveProgress(forceInitial: Boolean = false, isFinal: Boolean = false) {
+            emitMutex.lock()
+            try {
+                val rotorList = buckets[0].orEmpty()
+                val othersList = listOfNotNull(
+                    buckets[1], buckets[2], buckets[3], buckets[4], buckets[5], buckets[6], buckets[7]
+                ).flatten()
+
+                if (!initialEmitted.get()) {
+                    val candidateBatch = rankAndBuildWaveTracks(
+                        rotorTracks = rotorList,
+                        otherTracks = othersList,
+                        allowFallbackToKnown = isFinal
+                    )
+                    val fastThresholdMet = candidateBatch.size >= 6 && (rotorList.isNotEmpty() || othersList.isNotEmpty())
+                    val canEmitEarly = fastThresholdMet || (forceInitial && candidateBatch.isNotEmpty())
+                    if (canEmitEarly || isFinal) {
+                        initialEmitted.set(true)
+                        if (candidateBatch.isNotEmpty()) {
+                            candidateBatch.forEach { emittedIds.add(it.id) }
+                            send(Result.success(WaveBatch(candidateBatch, isInitial = true)))
+                        } else if (isFinal) {
+                            send(Result.failure(IllegalStateException("Не удалось запустить «Мою волну». Проверьте подключение к сети.")))
+                        }
+                    }
+                } else if (isFinal) {
+                    val fullBatch = rankAndBuildWaveTracks(
+                        rotorTracks = rotorList,
+                        otherTracks = othersList,
+                        allowFallbackToKnown = false
+                    )
+                    val extra = fullBatch.filter { it.id !in emittedIds }
+                    if (extra.isNotEmpty()) {
+                        extra.forEach { emittedIds.add(it.id) }
+                        send(Result.success(WaveBatch(extra, isInitial = false)))
+                    }
+                }
+            } finally {
+                emitMutex.unlock()
+            }
+        }
+
+        val sourceJobsSpec = buildList<Pair<Int, suspend () -> List<Track>>> {
+            if (!token.isNullOrBlank()) {
+                add(0 to { yandexClient.createRotorSession(token, tuning, seedTrackId = rotorSeedTrackId).getOrNull()?.tracks.orEmpty() })
+            }
+            add(1 to { yandexClient.searchTracks(token, query).getOrDefault(emptyList()) })
+            add(2 to { multiSourceClient.searchHitmoTracks(query, limit = 10) })
+            add(3 to { innerTubeClient.searchMusicTracks(ytQuery, limit = 16).getOrDefault(emptyList()) })
+            add(4 to { multiSourceClient.searchSaavnTracks(query, limit = 6) })
+            add(5 to { multiSourceClient.searchSoundCloudTracks(query, limit = 10) })
+            add(6 to { multiSourceClient.searchAudiusTracks(query, limit = 6) })
+            if (tuning.character == WaveCharacter.POPULAR || (liked.isEmpty() && recent.isEmpty())) {
+                add(7 to { yandexClient.fetchChartTracks(token).getOrDefault(emptyList()) })
+            }
+        }
+
+        remainingTasks.set(sourceJobsSpec.size)
+
+        coroutineScope {
+            val graceTimer = launch {
+                delay(1_000L)
+                if (!initialEmitted.get()) {
+                    tryEmitWaveProgress(forceInitial = true, isFinal = false)
+                }
+            }
+            sourceJobsSpec.forEach { (bucketIdx, fetcher) ->
+                launch(Dispatchers.IO) {
+                    val tracks = withTimeoutOrNull(3_000L) {
+                        runCatching { fetcher() }.getOrDefault(emptyList())
+                    }.orEmpty()
+                    if (tracks.isNotEmpty()) {
+                        buckets[bucketIdx] = tracks
+                    }
+                    val left = remainingTasks.decrementAndGet()
+                    if (left <= 0) {
+                        graceTimer.cancel()
+                        tryEmitWaveProgress(forceInitial = true, isFinal = true)
+                    } else if (tracks.isNotEmpty() && !initialEmitted.get()) {
+                        tryEmitWaveProgress(forceInitial = false, isFinal = false)
                     }
                 }
             }
-
-        val rotorAccepted = rotorTracks.filter { isAllowedWaveCandidate(it) }
-
-        val combined = when (tuning.character) {
-            WaveCharacter.FAVORITE -> if (tuning.excludeLiked) {
-                (rotorAccepted + fullDiscovered)
-            } else {
-                (liked.shuffled().take(8) + rotorAccepted + fullDiscovered)
-            }
-            WaveCharacter.DISCOVER -> {
-                val unseen = fullDiscovered.filter {
-                    "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" !in knownKeys
-                }
-                if (unseen.isNotEmpty()) (rotorAccepted + unseen) else (rotorAccepted + fullDiscovered)
-            }
-            WaveCharacter.SHAKE_UP -> (rotorAccepted + fullDiscovered.shuffled() + recent.shuffled().take(4))
-            else -> {
-                // Blend personalized Rotor tracks with diverse multi-source discoveries & occasional favorites
-                val favoriteSparks = if (excludeTrackIds.isEmpty() && !tuning.excludeLiked) liked.shuffled().take(3) else emptyList()
-                (rotorAccepted + fullDiscovered + favoriteSparks)
-            }
-        }
-            .distinctBy { it.id }
-            .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-
-        val filtered = combined.filter { isAllowedWaveCandidate(it) }
-        val finalPool = when {
-            filtered.isNotEmpty() -> filtered
-            combined.isNotEmpty() && !tuning.excludeLiked -> combined.filter {
-                (!blockMadkid || !isBlockedMadkidTrack(it)) && (!blockPhonk || !isBlockedPhonkTrack(it))
-            }
-            !tuning.excludeLiked && (liked.isNotEmpty() || recent.isNotEmpty()) -> (liked + recent).filter {
-                (!blockMadkid || !isBlockedMadkidTrack(it)) && (!blockPhonk || !isBlockedPhonkTrack(it))
-            }.distinctBy { it.id }.shuffled()
-            else -> recent.filterNot {
-                isLikedTrack(it) || (blockMadkid && isBlockedMadkidTrack(it)) || (blockPhonk && isBlockedPhonkTrack(it))
-            }.distinctBy { it.id }.shuffled()
-        }
-
-        if (finalPool.isNotEmpty()) {
-            Result.success(interleaveWaveTracks(finalPool).take(28))
-        } else {
-            Result.failure(IllegalStateException("Не удалось запустить «Мою волну». Проверьте подключение к сети."))
         }
     }
 
-    private data class WaveDiscoveryBundle(
-        val rotor: List<Track>,
-        val multi: List<Track>,
-        val yt: List<Track>,
-        val ymSearch: List<Track>,
-        val chart: List<Track>
-    )
+    /**
+     * Compatibility suspend wrapper returning merged Wave tracks (e.g. for endless queue refills).
+     */
+    suspend fun buildWaveQueue(
+        tuning: WaveTuning,
+        excludeTrackIds: Set<String> = emptySet(),
+        rotorSeedTrackId: String? = null
+    ): Result<List<Track>> = withContext(Dispatchers.IO) {
+        val merged = mutableListOf<Track>()
+        var lastError: Throwable? = null
+        buildWaveQueueProgressive(tuning, excludeTrackIds, rotorSeedTrackId).collect { res ->
+            res.onSuccess { batch -> merged.addAll(batch.tracks) }
+                .onFailure { err -> lastError = err }
+        }
+        val distinct = merged.distinctBy { it.id }
+        if (distinct.isNotEmpty()) {
+            Result.success(distinct.take(28))
+        } else {
+            Result.failure(lastError ?: IllegalStateException("Не удалось запустить «Мою волну». Проверьте подключение к сети."))
+        }
+    }
 
     fun observePlaylistCoverCollageMap(): Flow<Map<String, List<String>>> =
         dao.observePlaylistCoverRows().map { rows ->
@@ -2853,7 +3012,7 @@ class MusicRepository(
         private const val STREAM_TRACKS_CACHE_TRIM_TARGET_BYTES = 240L * 1024L * 1024L
         private const val MAX_CACHEABLE_TRACK_BYTES = 18L * 1024L * 1024L
         private const val MIN_LONG_TRACK_BYTES = 650L * 1024L
-        private const val PROGRESSIVE_START_BYTES = 160L * 1024L
+        private const val PROGRESSIVE_START_BYTES = 64L * 1024L
 
         private val MADKID_REGEX = Regex(
             "(?:^|[^a-zа-яё0-9])(mad\\s*k[i1]d|m[a1]dk[i1]d|m1k[i1]d|моткид|мадкид|м[а1]дкид|м1кид|мэдкид)(?:$|[^a-zа-яё0-9])",

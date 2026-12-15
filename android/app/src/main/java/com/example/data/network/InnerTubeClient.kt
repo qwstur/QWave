@@ -24,16 +24,16 @@ class InnerTubeClient(httpClient: OkHttpClient) {
 
     // Fast-fail client so ISP-throttled/blocked YouTube endpoints never stall stream resolution
     private val fastHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .readTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .callTimeout(4000, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .connectTimeout(1700, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .readTimeout(2400, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .callTimeout(3000, java.util.concurrent.TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
     private val fastSearchHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(1800, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .readTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
-        .callTimeout(2600, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .connectTimeout(1400, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .readTimeout(1800, java.util.concurrent.TimeUnit.MILLISECONDS)
+        .callTimeout(2200, java.util.concurrent.TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -42,9 +42,13 @@ class InnerTubeClient(httpClient: OkHttpClient) {
             runCatching {
                 coroutineScope {
                     val musicDef = async { searchYouTubeMusicSongs(query, limit, fastSearchHttpClient) }
+                    val generalDef = async { searchYouTubeGeneral(query, limit, fastSearchHttpClient) }
                     val musicResults = musicDef.await()
-                    if (musicResults.isNotEmpty()) return@coroutineScope musicResults
-                    searchYouTubeGeneral(query, limit, fastSearchHttpClient)
+                    if (musicResults.isNotEmpty()) {
+                        generalDef.cancel()
+                        return@coroutineScope musicResults
+                    }
+                    generalDef.await()
                 }
             }
         }
@@ -62,12 +66,17 @@ class InnerTubeClient(httpClient: OkHttpClient) {
         val cleanedArtist = cleanArtistName(artist)
         val query = "$cleanedArtist $cleanedTitle".trim()
 
-        val musicCandidates = searchYouTubeMusicSongs(query, 10)
-        val bestMusic = pickBestCandidate(musicCandidates, cleanedArtist, cleanedTitle, title, targetDurationMs)
-        if (bestMusic != null) return@withContext bestMusic
+        coroutineScope {
+            val musicDef = async { searchYouTubeMusicSongs(query, 10, fastSearchHttpClient) }
+            val generalDef = async { searchYouTubeGeneral("$query audio", 10, fastSearchHttpClient) }
 
-        val generalCandidates = searchYouTubeGeneral("$query audio", 10)
-        pickBestCandidate(generalCandidates, cleanedArtist, cleanedTitle, title, targetDurationMs)
+            val bestMusic = pickBestCandidate(musicDef.await(), cleanedArtist, cleanedTitle, title, targetDurationMs)
+            if (bestMusic != null) {
+                generalDef.cancel()
+                return@coroutineScope bestMusic
+            }
+            pickBestCandidate(generalDef.await(), cleanedArtist, cleanedTitle, title, targetDurationMs)
+        }
     }
 
     private fun pickBestCandidate(
@@ -234,7 +243,7 @@ class InnerTubeClient(httpClient: OkHttpClient) {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", userAgent)
-            .header("Range", "bytes=0-32767")
+            .header("Range", "bytes=0-4095")
             .get()
             .build()
         fastHttpClient.newCall(req).execute().use { resp ->

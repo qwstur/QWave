@@ -27,9 +27,9 @@ data class YandexAccountInfo(
 class YandexMusicClient(private val httpClient: OkHttpClient) {
 
     private val fastSearchHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(1800, TimeUnit.MILLISECONDS)
-        .readTimeout(2400, TimeUnit.MILLISECONDS)
-        .callTimeout(2800, TimeUnit.MILLISECONDS)
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(2000, TimeUnit.MILLISECONDS)
+        .callTimeout(2300, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -634,7 +634,7 @@ class YandexMusicClient(private val httpClient: OkHttpClient) {
                 .get()
                 .build()
 
-            val downloadInfoUrl = httpClient.newCall(infoReq).execute().use { response ->
+            val downloadInfoUrl = fastSearchHttpClient.newCall(infoReq).execute().use { response ->
                 if (response.code == 451) return@withContext YandexDirectOutcome.GeoBlocked(451)
                 if (!response.isSuccessful) return@withContext YandexDirectOutcome.Unavailable
                 val root = JSONObject(response.body?.string().orEmpty())
@@ -663,7 +663,7 @@ class YandexMusicClient(private val httpClient: OkHttpClient) {
                 .get()
                 .build()
 
-            val streamUrl = httpClient.newCall(xmlReq).execute().use { response ->
+            val streamUrl = fastSearchHttpClient.newCall(xmlReq).execute().use { response ->
                 if (response.code == 451) return@withContext YandexDirectOutcome.GeoBlocked(451)
                 if (!response.isSuccessful) return@withContext YandexDirectOutcome.Unavailable
                 val xml = response.body?.string().orEmpty()
@@ -677,16 +677,18 @@ class YandexMusicClient(private val httpClient: OkHttpClient) {
             }
 
             // Guard against 30-second Yandex preview clips returned without Plus
-            val contentLength = runCatching {
-                val headReq = Request.Builder()
-                    .url(streamUrl)
-                    .header("Authorization", "OAuth $token")
-                    .head()
-                    .build()
-                httpClient.newCall(headReq).execute().use { headResp ->
-                    headResp.header("Content-Length")?.toLongOrNull() ?: 0L
-                }
-            }.getOrDefault(0L)
+            val contentLength = if (trackDurationMs >= 65_000L) {
+                runCatching {
+                    val headReq = Request.Builder()
+                        .url(streamUrl)
+                        .header("Authorization", "OAuth $token")
+                        .head()
+                        .build()
+                    fastSearchHttpClient.newCall(headReq).execute().use { headResp ->
+                        headResp.header("Content-Length")?.toLongOrNull() ?: 0L
+                    }
+                }.getOrDefault(0L)
+            } else 0L
             if (contentLength > 0L) {
                 val minExpectedForDuration = if (trackDurationMs >= 65_000L) (trackDurationMs / 1000L) * 7_500L else 0L
                 if (contentLength < 1_050_000L || contentLength < minExpectedForDuration) {

@@ -196,8 +196,8 @@ class QwstursApp : Application(), ImageLoaderFactory {
         val settingsStore = SettingsStore(this)
 
         val dispatcher = Dispatcher().apply {
-            maxRequests = 48
-            maxRequestsPerHost = 12
+            maxRequests = 64
+            maxRequestsPerHost = 16
         }
 
         okHttpClient = OkHttpClient.Builder()
@@ -252,6 +252,11 @@ class QwstursApp : Application(), ImageLoaderFactory {
 
         appScope.launch {
             repository.ensureDefaultPlaylists()
+        }
+
+        // Pre-warm SoundCloud client_id quietly in the background so interactive Search never downloads JS bundles
+        appScope.launch {
+            runCatching { multiSourceClient.warmUpInBackground() }
         }
 
         appScope.launch {

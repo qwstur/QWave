@@ -42,9 +42,9 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
 
     // Fast-fail OkHttp clone so blocked or overloaded hosts never stall search or stream resolution
     private val fastHttpClient: OkHttpClient = httpClient.newBuilder()
-        .connectTimeout(1800, TimeUnit.MILLISECONDS)
-        .readTimeout(2400, TimeUnit.MILLISECONDS)
-        .callTimeout(2800, TimeUnit.MILLISECONDS)
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(1900, TimeUnit.MILLISECONDS)
+        .callTimeout(2300, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(false)
         .build()
 
@@ -60,6 +60,13 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
     private var soundCloudClientIdFetchedAt: Long = 0L
     @Volatile
     private var soundCloudClientIdNegativeUntil: Long = 0L
+    private val soundCloudIdLock = Any()
+    @Volatile
+    private var inFlightSoundCloudId: CompletableDeferred<String?>? = null
+
+    suspend fun warmUpInBackground() {
+        runCatching { getOrFetchSoundCloudClientId() }
+    }
 
     /**
      * Searches across Hitmo, Saavn, SoundCloud, Audius, and optionally Piped in parallel.
@@ -644,58 +651,80 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         }
         if (now < soundCloudClientIdNegativeUntil) return null
 
-        val found = runCatching {
-            val homeReq = Request.Builder()
-                .url("https://soundcloud.com/")
-                .header("User-Agent", DESKTOP_USER_AGENT)
-                .header("Accept", "text/html,application/xhtml+xml")
-                .header("Accept-Language", "en-US,en;q=0.9")
-                .get()
-                .build()
-            val html = fastHttpClient.newCall(homeReq).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                resp.body?.string().orEmpty()
+        var shouldFetch = false
+        val deferred = synchronized(soundCloudIdLock) {
+            val active = inFlightSoundCloudId
+            if (active != null && active.isActive) {
+                active
+            } else {
+                shouldFetch = true
+                CompletableDeferred<String?>().also { inFlightSoundCloudId = it }
             }
-            val scriptUrls = SC_SCRIPT_REGEX.findAll(html).map { it.groupValues[1] }.toList().asReversed().take(5)
-            if (scriptUrls.isEmpty()) return@runCatching null
+        }
+        if (!shouldFetch) {
+            return runCatching { deferred.await() }.getOrNull()
+        }
 
-            coroutineScope {
-                val winner = CompletableDeferred<String?>()
-                val jobs = scriptUrls.map { scriptUrl ->
-                    launch(Dispatchers.IO) {
-                        val js = runCatching {
-                            val jsReq = Request.Builder()
-                                .url(scriptUrl)
-                                .header("User-Agent", DESKTOP_USER_AGENT)
-                                .get()
-                                .build()
-                            fastHttpClient.newCall(jsReq).execute().use { resp ->
-                                if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+        val found = try {
+            runCatching {
+                val homeReq = Request.Builder()
+                    .url("https://soundcloud.com/")
+                    .header("User-Agent", DESKTOP_USER_AGENT)
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .get()
+                    .build()
+                val html = fastHttpClient.newCall(homeReq).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching null
+                    resp.body?.string().orEmpty()
+                }
+                val scriptUrls = SC_SCRIPT_REGEX.findAll(html).map { it.groupValues[1] }.toList().asReversed().take(5)
+                if (scriptUrls.isEmpty()) return@runCatching null
+
+                coroutineScope {
+                    val winner = CompletableDeferred<String?>()
+                    val jobs = scriptUrls.map { scriptUrl ->
+                        launch(Dispatchers.IO) {
+                            val js = runCatching {
+                                val jsReq = Request.Builder()
+                                    .url(scriptUrl)
+                                    .header("User-Agent", DESKTOP_USER_AGENT)
+                                    .get()
+                                    .build()
+                                fastHttpClient.newCall(jsReq).execute().use { resp ->
+                                    if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
+                                }
+                            }.getOrDefault("")
+                            val cid = SC_CLIENT_ID_REGEX.find(js)?.groupValues?.getOrNull(1)
+                            if (!cid.isNullOrBlank() && cid.length >= 20) {
+                                winner.complete(cid)
                             }
-                        }.getOrDefault("")
-                        val cid = SC_CLIENT_ID_REGEX.find(js)?.groupValues?.getOrNull(1)
-                        if (!cid.isNullOrBlank() && cid.length >= 20) {
-                            winner.complete(cid)
                         }
                     }
+                    launch {
+                        jobs.forEach { it.join() }
+                        if (!winner.isCompleted) winner.complete(null)
+                    }
+                    val cid = winner.await()
+                    coroutineContext.cancelChildren()
+                    cid
                 }
-                launch {
-                    jobs.forEach { it.join() }
-                    if (!winner.isCompleted) winner.complete(null)
-                }
-                val cid = winner.await()
-                coroutineContext.cancelChildren()
-                cid
+            }.getOrNull()
+        } finally {
+            synchronized(soundCloudIdLock) {
+                inFlightSoundCloudId = null
             }
-        }.getOrNull()
+        }
 
+        val doneAt = System.currentTimeMillis()
         if (!found.isNullOrBlank()) {
             cachedSoundCloudClientId = found
-            soundCloudClientIdFetchedAt = now
+            soundCloudClientIdFetchedAt = doneAt
             soundCloudClientIdNegativeUntil = 0L
         } else {
-            soundCloudClientIdNegativeUntil = now + 180_000L
+            soundCloudClientIdNegativeUntil = doneAt + 180_000L
         }
+        deferred.complete(found)
         return found
     }
 

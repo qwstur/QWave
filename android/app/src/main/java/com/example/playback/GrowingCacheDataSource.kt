@@ -15,7 +15,7 @@ import kotlin.math.min
 
 /**
  * Media3 DataSource reading from a concurrently downloading cache file (`qwsturs-cache://<key>`).
- * Playback begins as soon as the initial ~160 KB lands on disk while the single upstream HTTP GET
+ * Playback begins as soon as the initial ~64 KB lands on disk while the single upstream HTTP GET
  * continues writing sequentially to completion, enabling instant local seeks without CDN 403/416 errors.
  */
 @UnstableApi
