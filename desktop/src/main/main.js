@@ -33,12 +33,22 @@ const { DiscordRpcClient } = require('./discordRpc');
 
 const discordRpc = new DiscordRpcClient();
 
-// Enable native Linux MPRIS2 / Windows SMTC / macOS Media Keys & smooth hardware compositing
+// Enable native Linux MPRIS2 / Windows SMTC / macOS Media Keys & locked hardware GPU compositing (60/120+ FPS)
 app.setName('QWave');
 if (process.platform === 'win32') {
   app.setAppUserModelId('dev.qwstur.qwave');
 }
-app.commandLine.appendSwitch('enable-features', 'HardwareMediaKeyHandling,MediaSessionService');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('enable-accelerated-2d-canvas');
+app.commandLine.appendSwitch('enable-smooth-scrolling');
+app.commandLine.appendSwitch(
+  'enable-features',
+  process.platform === 'linux'
+    ? 'HardwareMediaKeyHandling,MediaSessionService,CanvasOopRasterization,VaapiVideoDecoder'
+    : 'HardwareMediaKeyHandling,MediaSessionService,CanvasOopRasterization'
+);
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {

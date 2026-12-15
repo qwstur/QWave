@@ -1026,18 +1026,47 @@ function updateKaraokeWordStates() {
 // -----------------------------------------------------------------------------
 // HiDPI Interactive Waveform + Bass-Reactive Artwork Energy
 // -----------------------------------------------------------------------------
-function drawWaveform() {
+let wfCachedWidth = 520;
+let wfCachedHeight = 64;
+let wfResizeObserver = null;
+let lastWfDrawSignature = '';
+
+function ensureWaveformObserver(canvas) {
+  if (!canvas || wfResizeObserver || typeof ResizeObserver === 'undefined') return;
+  wfResizeObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const cr = entry.contentRect;
+      if (cr.width > 0) wfCachedWidth = cr.width;
+      if (cr.height > 0) wfCachedHeight = cr.height;
+    }
+    lastWfDrawSignature = '';
+  });
+  wfResizeObserver.observe(canvas);
+}
+
+function drawWaveform(force = false) {
   const canvas = document.getElementById('fs-waveform');
   if (!canvas || !state.fullscreenOpen) return;
+  ensureWaveformObserver(canvas);
 
-  const rect = canvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const targetW = Math.max(320, Math.round((rect.width || 520) * dpr));
-  const targetH = Math.max(48, Math.round((rect.height || 64) * dpr));
+  const wCss = wfCachedWidth || canvas.clientWidth || 520;
+  const hCss = wfCachedHeight || canvas.clientHeight || 64;
+  const targetW = Math.max(320, Math.round(wCss * dpr));
+  const targetH = Math.max(48, Math.round(hCss * dpr));
   if (canvas.width !== targetW || canvas.height !== targetH) {
     canvas.width = targetW;
     canvas.height = targetH;
+    lastWfDrawSignature = '';
   }
+
+  const progress = state.durationMs > 0 ? Math.max(0, Math.min(1, state.currentTimeMs / state.durationMs)) : 0;
+  const isLive = state.isPlaying && !state.settings.ecoModeEnabled && state.settings.animationStyle !== 'MINIMAL';
+  const sig = `${Math.round(progress * 1000)}|${targetW}x${targetH}|${isLive ? 1 : 0}`;
+  if (!force && !isLive && sig === lastWfDrawSignature) {
+    return;
+  }
+  lastWfDrawSignature = sig;
 
   const ctx = canvas.getContext('2d');
   const w = canvas.width;
@@ -1047,16 +1076,18 @@ function drawWaveform() {
   const count = waveformSeeds.length;
   const gap = 3.5 * dpr;
   const barW = Math.max(2.5 * dpr, (w - gap * (count - 1)) / count);
-  const progress = state.durationMs > 0 ? Math.max(0, Math.min(1, state.currentTimeMs / state.durationMs)) : 0;
   const spectrum = state.settings.ecoModeEnabled ? null : audio.getSpectrumBars(count);
 
-  // Subtle bass pulse CSS variable on fullscreen player
-  const fsEl = document.getElementById('fullscreen-player');
-  if (spectrum && state.isPlaying && state.settings.animationStyle !== 'MINIMAL') {
-    const bassEnergy = ((spectrum[1] || 0) + (spectrum[2] || 0) + (spectrum[3] || 0)) / 3;
-    fsEl.style.setProperty('--bass-energy', bassEnergy.toFixed(3));
-  } else {
-    fsEl.style.setProperty('--bass-energy', '0');
+  // Animate ONLY the cover img GPU transform directly (never mutate CSS vars on #fullscreen-player!)
+  const coverImg = document.getElementById('fs-cover-img');
+  if (coverImg) {
+    const isImmersive = state.settings.playerStyle === 'IMMERSIVE_WAVEFORM';
+    if (spectrum && isLive && isImmersive) {
+      const bassEnergy = ((spectrum[1] || 0) + (spectrum[2] || 0) + (spectrum[3] || 0)) / 3;
+      coverImg.style.transform = `scale(${(1 + bassEnergy * 0.04).toFixed(4)}) translateZ(0)`;
+    } else if (coverImg.style.transform) {
+      coverImg.style.transform = '';
+    }
   }
 
   for (let i = 0; i < count; i++) {
@@ -1077,8 +1108,11 @@ function drawWaveform() {
 
 function startWaveformLoop() {
   if (waveAnimFrame) cancelAnimationFrame(waveAnimFrame);
+  lastWfDrawSignature = '';
   const tick = () => {
     if (!state.fullscreenOpen) {
+      const coverImg = document.getElementById('fs-cover-img');
+      if (coverImg && coverImg.style.transform) coverImg.style.transform = '';
       waveAnimFrame = null;
       return;
     }
@@ -1742,7 +1776,7 @@ function setupIcePhysicsScrolling() {
     }
   }, true);
 
-  // Ice-inertia mouse wheel everywhere (horizontal sliders + vertical panes)
+  // Smooth horizontal wheel gliding on slidebars (leave vertical scroll to Chromium's native 120Hz compositor thread!)
   document.addEventListener('wheel', (e) => {
     if (e.ctrlKey || e.metaKey) return;
     const eco = state.settings?.ecoModeEnabled || state.settings?.animationStyle === 'MINIMAL';
@@ -1758,21 +1792,8 @@ function setupIcePhysicsScrolling() {
           st.vx = Math.max(-52, Math.min(52, st.vx + delta * 0.32));
           kickLoop(hBox);
         }
-        return;
       }
     }
-
-    if (eco) return;
-    const vSelectors = '.main-content, #global-search-popover, #fs-lyrics-scroll, #drawer-body, .sidebar-playlists';
-    const vBox = e.target.closest(vSelectors);
-    if (!vBox || vBox.scrollHeight <= vBox.clientHeight || !e.deltaY) return;
-    const atTop = vBox.scrollTop <= 0 && e.deltaY < 0;
-    const atBot = vBox.scrollTop + vBox.clientHeight >= vBox.scrollHeight - 1 && e.deltaY > 0;
-    if (atTop || atBot) return;
-    e.preventDefault();
-    const st = getState(vBox);
-    st.vy = Math.max(-56, Math.min(56, st.vy + e.deltaY * 0.30));
-    kickLoop(vBox);
   }, { passive: false });
 }
 
