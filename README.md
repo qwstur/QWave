@@ -11,20 +11,26 @@
 
 <p>
   <a href="https://t.me/qwstur"><img src="https://img.shields.io/badge/Telegram-%40qwstur-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram"></a>
-  <a href="https://github.com/qwstur/QWave/releases"><img src="https://img.shields.io/github/v/release/qwstur/QWave?include_prereleases&style=for-the-badge&label=Версия&color=7CC4FA" alt="Release"></a>
-  <a href="https://github.com/qwstur/QWave/releases"><img src="https://img.shields.io/github/downloads/qwstur/QWave/total?style=for-the-badge&label=Скачиваний&color=34D399" alt="Downloads"></a>
+  <a href="#скачать"><img src="https://img.shields.io/badge/Release-v1.0.0_(20.12)-7CC4FA?style=for-the-badge&logo=github&logoColor=white" alt="Release"></a>
   <a href="https://github.com/qwstur/QWave/stargazers"><img src="https://img.shields.io/github/stars/qwstur/QWave?style=for-the-badge&label=Stars&color=F2B84B" alt="Stars"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/qwstur/QWave?style=for-the-badge&label=Лицензия&color=64748B" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge" alt="License"></a>
+</p>
+
+<p>
+  <a href="#скачать"><img src="https://img.shields.io/badge/Android-APK-3DDC84?style=flat-square&logo=android&logoColor=white" alt="Android"></a>
+  <a href="#скачать"><img src="https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows"></a>
+  <a href="#скачать"><img src="https://img.shields.io/badge/macOS-M1--M4_%2F_Intel-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS"></a>
+  <a href="#скачать"><img src="https://img.shields.io/badge/Linux-.deb_%2F_AppImage-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux"></a>
 </p>
 
 <p>
   <a href="#о-проекте">О проекте</a> •
   <a href="#как-это-работает">Как устроено</a> •
-  <a href="#киллер-фичи">Киллер-фичи</a> •
+  <a href="#киллер-фичи">Фичи</a> •
   <a href="#скачать">Скачать</a> •
   <a href="#сборка-из-исходников">Сборка</a> •
-  <a href="#english">English</a> •
-  <a href="https://t.me/qwstur">Мой ТГК</a>
+  <a href="#english">EN</a> •
+  <a href="https://t.me/qwstur">ТГК</a>
 </p>
 
 </div>
@@ -175,4 +181,4 @@ cd QWave/android
 
 Делал `qwstur`. Все свежие апдейты, тестовые билды и фиксы выкладываю сначала в канал:
 
-<a href="https://t.me/qwstur"><img src="https://img.shields.io/badge/Подписаться_на_ТГК-@qwstur-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram @qwstur"></a>
+<a href="https://t.me/qwstur"><img src="https://img.shields.io/badge/%D0%9F%D0%BE%D0%B4%D0%BF%D0%B8%D1%81%D0%B0%D1%82%D1%8C%D1%81%D1%8F_%D0%BD%D0%B0_%D0%A2%D0%93%D0%9A-%40qwstur-26A5E4?style=for-the-badge&logo=telegram&logoColor=white" alt="Telegram @qwstur"></a>
