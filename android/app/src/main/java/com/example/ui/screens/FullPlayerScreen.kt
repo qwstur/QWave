@@ -1959,11 +1959,30 @@ private fun SyncedLyricsView(
 
             LaunchedEffect(activeIndex, lyrics.trackId) {
                 if (activeIndex >= 0 && !listState.isScrollInProgress) {
-                    val target = (activeIndex - 2).coerceAtLeast(0)
+                    if (listState.layoutInfo.viewportSize.height == 0) kotlinx.coroutines.delay(36L)
+                    val info = listState.layoutInfo
+                    val itemSize = info.visibleItemsInfo
+                        .firstOrNull { it.index == activeIndex }?.size
+                        ?: 132
+                    val centerOffset = if (info.viewportSize.height > 0) {
+                        (-((info.viewportStartOffset + info.viewportEndOffset - itemSize) / 2)).coerceAtLeast(0)
+                    } else 0
                     if (reducedMotion) {
-                        listState.scrollToItem(target)
+                        listState.scrollToItem(activeIndex, centerOffset)
                     } else {
-                        listState.animateScrollToItem(target)
+                        listState.animateScrollToItem(activeIndex, centerOffset)
+                    }
+                    if (info.viewportSize.height > 0) {
+                        kotlinx.coroutines.delay(48L)
+                        val settled = listState.layoutInfo
+                        val activeInfo = settled.visibleItemsInfo
+                            .firstOrNull { it.index == activeIndex }
+                        if (activeInfo != null) {
+                            val desiredOffset = ((settled.viewportStartOffset + settled.viewportEndOffset) - activeInfo.size) / 2
+                            if (abs(activeInfo.offset - desiredOffset) > 14) {
+                                listState.animateScrollToItem(activeIndex, (-desiredOffset).coerceAtLeast(0))
+                            }
+                        }
                     }
                 } else if (activeIndex < 0 && !listState.isScrollInProgress) {
                     listState.scrollToItem(0)
@@ -1971,37 +1990,43 @@ private fun SyncedLyricsView(
             }
 
             Column(modifier = Modifier.fillMaxSize()) {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(vertical = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .testTag("synced_lyrics_list")
                 ) {
-                    itemsIndexed(
-                        items = lines,
-                        key = { idx, line -> "${idx}_${line.timeMs}" },
-                        contentType = { _, _ -> "lyric_row" }
-                    ) { index, line ->
-                        val isActive = index == activeIndex
-                        val nextTimeMs = lines.getOrNull(index + 1)?.timeMs
-                            ?: durationMs.takeIf { it > line.timeMs }
-                            ?: (line.timeMs + 3500L)
-                        LyricsTimecodedLineRow(
-                            text = line.text,
-                            words = line.words,
-                            lineStartMs = line.timeMs,
-                            lineEndMs = nextTimeMs,
-                            karaokePosMs = if (isKaraokeMode && isActive) karaokePosMs else -1L,
-                            isKaraokeMode = isKaraokeMode,
-                            timeLabel = formatDuration(line.timeMs),
-                            isActive = isActive,
-                            isNear = activeIndex >= 0 && abs(index - activeIndex) == 1,
-                            isPast = activeIndex >= 0 && index < activeIndex,
-                            onClick = { onSeekTo(line.timeMs) }
-                        )
+                    val centerPad = (maxHeight * 0.50f).coerceAtLeast(36.dp)
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(vertical = centerPad),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("synced_lyrics_list")
+                    ) {
+                        itemsIndexed(
+                            items = lines,
+                            key = { idx, line -> "${idx}_${line.timeMs}" },
+                            contentType = { _, _ -> "lyric_row" }
+                        ) { index, line ->
+                            val isActive = index == activeIndex
+                            val nextTimeMs = lines.getOrNull(index + 1)?.timeMs
+                                ?: durationMs.takeIf { it > line.timeMs }
+                                ?: (line.timeMs + 3500L)
+                            LyricsTimecodedLineRow(
+                                text = line.text,
+                                words = line.words,
+                                lineStartMs = line.timeMs,
+                                lineEndMs = nextTimeMs,
+                                karaokePosMs = if (isKaraokeMode && isActive) karaokePosMs else -1L,
+                                isKaraokeMode = isKaraokeMode,
+                                timeLabel = formatDuration(line.timeMs),
+                                isActive = isActive,
+                                isNear = activeIndex >= 0 && abs(index - activeIndex) == 1,
+                                isPast = activeIndex >= 0 && index < activeIndex,
+                                onClick = { onSeekTo(line.timeMs) }
+                            )
+                        }
                     }
                 }
                 Row(
@@ -2045,54 +2070,79 @@ private fun SyncedLyricsView(
 
             LaunchedEffect(activeIndex) {
                 if (activeIndex >= 0 && !listState.isScrollInProgress) {
-                    val target = (activeIndex - 2).coerceAtLeast(0)
+                    if (listState.layoutInfo.viewportSize.height == 0) kotlinx.coroutines.delay(36L)
+                    val info = listState.layoutInfo
+                    val itemSize = info.visibleItemsInfo
+                        .firstOrNull { it.index == activeIndex }?.size
+                        ?: 120
+                    val centerOffset = if (info.viewportSize.height > 0) {
+                        (-((info.viewportStartOffset + info.viewportEndOffset - itemSize) / 2)).coerceAtLeast(0)
+                    } else 0
                     if (reducedMotion) {
-                        listState.scrollToItem(target)
+                        listState.scrollToItem(activeIndex, centerOffset)
                     } else {
-                        listState.animateScrollToItem(target)
+                        listState.animateScrollToItem(activeIndex, centerOffset)
+                    }
+                    if (info.viewportSize.height > 0) {
+                        kotlinx.coroutines.delay(48L)
+                        val settled = listState.layoutInfo
+                        val activeInfo = settled.visibleItemsInfo
+                            .firstOrNull { it.index == activeIndex }
+                        if (activeInfo != null) {
+                            val desiredOffset = ((settled.viewportStartOffset + settled.viewportEndOffset) - activeInfo.size) / 2
+                            if (abs(activeInfo.offset - desiredOffset) > 14) {
+                                listState.animateScrollToItem(activeIndex, (-desiredOffset).coerceAtLeast(0))
+                            }
+                        }
                     }
                 }
             }
 
             Column(modifier = Modifier.fillMaxSize()) {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(vertical = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                BoxWithConstraints(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .testTag("plain_lyrics_list")
                 ) {
-                    itemsIndexed(
-                        items = plainTimedLines,
-                        key = { idx, _ -> "plain_$idx" },
-                        contentType = { _, item ->
-                            when {
-                                item.text.isBlank() -> "spacer"
-                                item.estimatedTimeMs == null -> "header"
-                                else -> "lyric_row"
+                    val centerPad = (maxHeight * 0.50f).coerceAtLeast(32.dp)
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(vertical = centerPad),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("plain_lyrics_list")
+                    ) {
+                        itemsIndexed(
+                            items = plainTimedLines,
+                            key = { idx, _ -> "plain_$idx" },
+                            contentType = { _, item ->
+                                when {
+                                    item.text.isBlank() -> "spacer"
+                                    item.estimatedTimeMs == null -> "header"
+                                    else -> "lyric_row"
+                                }
                             }
-                        }
-                    ) { index, item ->
-                        if (item.text.isBlank()) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                        } else if (item.estimatedTimeMs == null) {
-                            Text(
-                                text = item.text,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        } else {
-                            LyricsTimecodedLineRow(
-                                text = item.text,
-                                timeLabel = null,
-                                isActive = index == activeIndex,
-                                isNear = activeIndex >= 0 && abs(index - activeIndex) == 1,
-                                isPast = activeIndex >= 0 && index < activeIndex,
-                                onClick = { onSeekTo(item.estimatedTimeMs) }
-                            )
+                        ) { index, item ->
+                            if (item.text.isBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                            } else if (item.estimatedTimeMs == null) {
+                                Text(
+                                    text = item.text,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            } else {
+                                LyricsTimecodedLineRow(
+                                    text = item.text,
+                                    timeLabel = null,
+                                    isActive = index == activeIndex,
+                                    isNear = activeIndex >= 0 && abs(index - activeIndex) == 1,
+                                    isPast = activeIndex >= 0 && index < activeIndex,
+                                    onClick = { onSeekTo(item.estimatedTimeMs) }
+                                )
+                            }
                         }
                     }
                 }

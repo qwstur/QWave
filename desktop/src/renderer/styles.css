@@ -2252,7 +2252,7 @@ body:not(.has-track) .player-bar {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 18px 8px 32px 0;
+  padding: 28% 8px 34% 0;
   mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 88%, transparent 100%);
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 88%, transparent 100%);
 }
