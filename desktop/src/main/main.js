@@ -1003,7 +1003,7 @@ function registerIpcHandlers() {
       streaming.searchProgressive(query, (update) => {
         if (Array.isArray(update?.tracks)) latest = update.tracks;
       }),
-      new Promise((resolve) => setTimeout(resolve, 3200))
+      new Promise((resolve) => setTimeout(resolve, 1900))
     ]);
     return latest.slice(0, 32);
   });
@@ -1032,18 +1032,42 @@ function registerIpcHandlers() {
 
   ipcMain.handle('stream:prefetch', async (_e, tracks) => {
     const settings = store.getSettings();
-    const targets = (tracks || []).slice(0, 3);
+    const targets = (tracks || []).filter(t => t && t.id).slice(0, 3);
+    if (!targets.length) return true;
+
+    let resolveFirstReady;
+    const firstReadyPromise = new Promise((res) => { resolveFirstReady = res; });
+    const firstGuardTimer = setTimeout(() => resolveFirstReady(), 650);
+
     await Promise.allSettled(
-      targets.map(async (t) => {
-        if (!t || !t.id) return;
+      targets.map(async (t, idx) => {
         lyricsEngine.getLyricsForTrack(t).catch(() => {});
-        if (store.findLocalFileForTrack(t) || settings.offlineModeOnly) return;
-        await streaming.resolveStreamForTrack(t, {
-          resolveOnly: !!settings.ecoModeEnabled,
-          waitForComplete: !settings.ecoModeEnabled
-        }).catch(() => {});
+        if (store.findLocalFileForTrack(t) || settings.offlineModeOnly) {
+          if (idx === 0) resolveFirstReady();
+          return;
+        }
+        if (idx === 0) {
+          try {
+            // Starts progressive download to cache (returns at 64 KB while continuing full download in background)
+            await streaming.resolveStreamForTrack(t, {
+              resolveOnly: !!settings.ecoModeEnabled,
+              waitForComplete: false
+            }).catch(() => {});
+          } finally {
+            clearTimeout(firstGuardTimer);
+            resolveFirstReady();
+          }
+        } else {
+          // Resolve URL metadata immediately in parallel, then cache audio bytes right after Track+1 clears 64 KB
+          await streaming.resolveStreamForTrack(t, { resolveOnly: true }).catch(() => {});
+          if (!settings.ecoModeEnabled) {
+            await firstReadyPromise;
+            await streaming.resolveStreamForTrack(t, { waitForComplete: false }).catch(() => {});
+          }
+        }
       })
     );
+    clearTimeout(firstGuardTimer);
     return true;
   });
 
@@ -1409,6 +1433,11 @@ app.whenReady().then(async () => {
   createMainWindow();
   createSystemTray();
   registerGlobalMediaShortcuts();
+
+  // Quietly pre-warm SoundCloud client_id in background so interactive Search never stalls on JS scraping
+  setTimeout(() => {
+    streaming.getSoundCloudClientId().catch(() => {});
+  }, 400);
 
   // Auto-rescan configured local folders quietly in the background after startup
   const configuredFolders = store.getSettings().localMusicFolders || [];

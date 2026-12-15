@@ -52,13 +52,14 @@ class StreamingEngine {
     this.resolvedCache = new Map();   // trackId -> { audioUrl, source, mimeType, headers, ts }
     this.sourceCooldownUntil = new Map(); // sourceKey -> epochMs (90s cooldown on failures)
     this.inFlightResolves = new Map(); // trackId -> Promise
-    this.inFlightDownloads = new Map(); // trackId|exclude -> Promise
+    this.inFlightDownloads = new Map(); // trackId|exclude -> { earlyPromise, finishPromise }
     this.activeCacheSessions = new Map(); // sessionKey -> session
     this.searchCache = new Map(); // lowercaseQuery -> { ts, tracks }
     this.innerTube = new YtInnerTubeClient((u, o, ms) => this.fetchWithTimeout(u, o, ms), scoreCandidate);
     this.scClientId = null;
     this.scClientIdTs = 0;
     this.scClientIdNegUntil = 0;
+    this.inFlightScClientId = null;
   }
 
   getYandexOAuthUrl() {
@@ -280,7 +281,7 @@ class StreamingEngine {
     };
     this.activeCacheSessions.set(sessionKey, session);
 
-    const START_READY_BYTES = 160 * 1024;
+    const START_READY_BYTES = 64 * 1024;
     let settleEarly;
     const earlyPromise = new Promise((resolve) => { settleEarly = resolve; });
     let earlySettled = false;
@@ -396,7 +397,192 @@ class StreamingEngine {
       return finalResult;
     })();
 
-    return waitForComplete ? finishTask : earlyPromise;
+    return waitForComplete
+      ? finishTask
+      : earlyPromise.then((res) => {
+          // Keep finishTask alive in the background without unhandled rejection warnings
+          finishTask.catch(() => {});
+          return res;
+        });
+  }
+
+  async _downloadCandidateToStreamCacheDual(track, candidate) {
+    let settleEarly;
+    const earlyPromise = new Promise((resolve) => { settleEarly = resolve; });
+    const dir = this.store.getStreamCacheDir?.();
+    if (!dir) {
+      const fail = { failed: true, reason: 'Missing stream cache directory' };
+      return { earlyPromise: Promise.resolve(fail), finishPromise: Promise.resolve(fail) };
+    }
+    fs.mkdirSync(dir, { recursive: true });
+
+    const finishPromise = (async () => {
+      const resp = await this._fetchAudioStreamResponse(candidate);
+      if (!resp || !resp.ok || !resp.body) {
+        const fail = { failed: true, reason: `HTTP ${resp?.status || 'network'}` };
+        settleEarly(fail);
+        return fail;
+      }
+      const contentType = (resp.headers.get('content-type') || candidate.mimeType || '').toLowerCase();
+      if (contentType.includes('text/html') || contentType.includes('mpegurl')) {
+        try { resp.body?.cancel?.(); } catch (_) {}
+        const fail = { failed: true, reason: `Unsupported content type: ${contentType}` };
+        settleEarly(fail);
+        return fail;
+      }
+      const expectedLen = Number(resp.headers.get('content-length')) || 0;
+      if (expectedLen > MAX_CACHEABLE_TRACK_BYTES) {
+        try { resp.body?.cancel?.(); } catch (_) {}
+        const large = { tooLarge: true };
+        settleEarly(large);
+        return large;
+      }
+      const minBytes = Number(track.durationMs || 0) >= 75_000 ? MIN_LONG_TRACK_BYTES : 16_384;
+      if (expectedLen > 0 && expectedLen < minBytes) {
+        try { resp.body?.cancel?.(); } catch (_) {}
+        const fail = { failed: true, reason: `Incomplete or 30s preview (${expectedLen} bytes)` };
+        settleEarly(fail);
+        return fail;
+      }
+
+      const ext = contentType.includes('webm') ? 'webm'
+        : contentType.includes('mp4') || contentType.includes('aac') || candidate.audioUrl.includes('.m4a') ? 'm4a'
+        : contentType.includes('ogg') ? 'ogg'
+        : contentType.includes('flac') ? 'flac'
+        : 'mp3';
+      const hash = this._trackHash(track.id);
+      const sourceTag = String(candidate.source || 'ONLINE').replace(/[^a-zA-Z0-9_]/g, '_');
+      const sessionKey = `${hash}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const partPath = path.join(dir, `${hash}__${sourceTag}_${Date.now()}.part`);
+      const outPath = path.join(dir, `${hash}__${sourceTag}.${ext}`);
+      const mimeType = guessMimeFromPath(outPath);
+
+      const session = {
+        key: sessionKey,
+        partPath,
+        outPath: null,
+        mimeType,
+        bytesWritten: 0,
+        expectedLen,
+        isFinished: false,
+        error: null,
+        createdAt: Date.now()
+      };
+      this.activeCacheSessions.set(sessionKey, session);
+
+      const START_READY_BYTES = 64 * 1024;
+      let earlySettled = false;
+      let writer = null;
+      let received = 0;
+      const reader = resp.body.getReader();
+
+      try {
+        writer = fs.createWriteStream(partPath);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.length;
+          if (received > MAX_CACHEABLE_TRACK_BYTES) {
+            try { await reader.cancel(); } catch (_) {}
+            try { writer.destroy(); } catch (_) {}
+            try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
+            session.error = 'TooLarge';
+            session.isFinished = true;
+            if (!earlySettled) {
+              earlySettled = true;
+              settleEarly({ tooLarge: true });
+            }
+            return { tooLarge: true };
+          }
+          if (!writer.write(Buffer.from(value))) {
+            await new Promise(res => writer.once('drain', res));
+          }
+          session.bytesWritten = received;
+          if (!earlySettled && received >= START_READY_BYTES) {
+            earlySettled = true;
+            settleEarly({
+              cached: {
+                isLocal: true,
+                isTempCache: true,
+                localFilePath: outPath,
+                audioUrl: `qwsturs-media://cache?key=${encodeURIComponent(sessionKey)}`,
+                source: candidate.source,
+                sourceLabel: candidate.sourceLabel,
+                mimeType,
+                youtubeVideoId: candidate.youtubeVideoId || track.youtubeVideoId || null
+              }
+            });
+          }
+        }
+        await new Promise((res, rej) => {
+          writer.end(() => res());
+          writer.on('error', rej);
+        });
+      } catch (err) {
+        try { writer?.destroy?.(); } catch (_) {}
+        try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
+        session.error = err.message || 'Download aborted';
+        session.isFinished = true;
+        if (!earlySettled) {
+          earlySettled = true;
+          settleEarly({ failed: true, reason: session.error });
+        }
+        return { failed: true, reason: session.error };
+      }
+
+      if (expectedLen > 0 && received < expectedLen) {
+        try { fs.unlinkSync(partPath); } catch (_) {}
+        session.error = `Truncated download (${received}/${expectedLen})`;
+        session.isFinished = true;
+        if (!earlySettled) {
+          earlySettled = true;
+          settleEarly({ failed: true, reason: session.error });
+        }
+        return { failed: true, reason: session.error };
+      }
+      if (received < minBytes) {
+        try { fs.unlinkSync(partPath); } catch (_) {}
+        session.error = `Incomplete or 30s preview (${received} bytes)`;
+        session.isFinished = true;
+        if (!earlySettled) {
+          earlySettled = true;
+          settleEarly({ failed: true, reason: session.error });
+        }
+        return { failed: true, reason: session.error };
+      }
+
+      this._deleteCachedStreamFiles(track.id);
+      fs.renameSync(partPath, outPath);
+      session.outPath = outPath;
+      session.bytesWritten = received;
+      session.isFinished = true;
+      this._pruneStreamCacheIfNeeded();
+
+      const cutoff = Date.now() - 20 * 60_000;
+      for (const [k, s] of this.activeCacheSessions) {
+        if (s.isFinished && s.createdAt < cutoff) this.activeCacheSessions.delete(k);
+      }
+
+      const finalResult = {
+        cached: {
+          isLocal: true,
+          isTempCache: true,
+          localFilePath: outPath,
+          audioUrl: `qwsturs-media://local?path=${encodeURIComponent(outPath)}`,
+          source: candidate.source,
+          sourceLabel: candidate.sourceLabel,
+          mimeType,
+          youtubeVideoId: candidate.youtubeVideoId || track.youtubeVideoId || null
+        }
+      };
+      if (!earlySettled) {
+        earlySettled = true;
+        settleEarly(finalResult);
+      }
+      return finalResult;
+    })();
+
+    return { earlyPromise, finishPromise };
   }
 
   invalidateStream(trackId) {
@@ -709,7 +895,7 @@ class StreamingEngine {
     try {
       const infoResp = await this.fetchWithTimeout(`${YANDEX_BASE}/tracks/${yandexTrackId}/download-info`, {
         headers: { Authorization: `OAuth ${token}`, 'X-Yandex-Music-Client': YANDEX_CLIENT_HEADER }
-      }, 3800);
+      }, 2400);
       if (!infoResp.ok) return null;
       const json = await infoResp.json();
       const items = json?.result || [];
@@ -729,7 +915,7 @@ class StreamingEngine {
 
       const xmlResp = await this.fetchWithTimeout(bestUrl, {
         headers: { Authorization: `OAuth ${token}` }
-      }, 3800);
+      }, 2400);
       if (!xmlResp.ok) return null;
       const xml = await xmlResp.text();
       const host = extractXmlTag(xml, 'host');
@@ -743,18 +929,20 @@ class StreamingEngine {
       const audioUrl = `https://${host}/get-mp3/${sign}/${ts}${filePath}`;
 
       // Guard against 30-second Yandex preview clips returned without Plus
-      try {
-        const headResp = await this.fetchWithTimeout(audioUrl, {
-          method: 'HEAD',
-          headers: { Authorization: `OAuth ${token}` }
-        }, 2500);
-        const len = Number(headResp.headers.get('content-length') || 0);
-        if (len > 0) {
-          if (len < 1_050_000 || (trackDurationMs >= 65_000 && len < Math.floor((trackDurationMs / 1000) * 7_500))) {
-            return null;
+      if (trackDurationMs >= 65_000) {
+        try {
+          const headResp = await this.fetchWithTimeout(audioUrl, {
+            method: 'HEAD',
+            headers: { Authorization: `OAuth ${token}` }
+          }, 1800);
+          const len = Number(headResp.headers.get('content-length') || 0);
+          if (len > 0) {
+            if (len < 1_050_000 || len < Math.floor((trackDurationMs / 1000) * 7_500)) {
+              return null;
+            }
           }
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
 
       return {
         audioUrl,
@@ -789,16 +977,26 @@ class StreamingEngine {
 
   async searchHitmo(query, limit = 12) {
     const cands = await this.fetchHitmoCandidates(query, limit);
-    return cands.map(c => ({
-      id: `hm_${c.id}`,
-      title: c.title,
-      artist: c.artist,
-      album: 'Hitmo',
-      durationMs: c.durationMs,
-      coverUrl: c.coverUrl,
-      mp3Url: c.mp3Url,
-      source: 'HITMO'
-    }));
+    return cands.map(c => {
+      const id = `hm_${c.id}`;
+      this.putPreResolved(id, {
+        audioUrl: c.mp3Url,
+        source: 'HITMO',
+        sourceLabel: 'Hitmo · MP3',
+        mimeType: 'audio/mpeg',
+        headers: { Referer: 'https://rus.hitmotop.com/' }
+      });
+      return {
+        id,
+        title: c.title,
+        artist: c.artist,
+        album: 'Hitmo',
+        durationMs: c.durationMs,
+        coverUrl: c.coverUrl,
+        mp3Url: c.mp3Url,
+        source: 'HITMO'
+      };
+    });
   }
 
   async resolveHitmo(artist, title, durationMs) {
@@ -917,41 +1115,51 @@ class StreamingEngine {
       return this.scClientId;
     }
     if (Date.now() < (this.scClientIdNegUntil || 0)) return null;
-    try {
-      const home = await this.fetchWithTimeout('https://soundcloud.com', {}, 2200);
-      if (!home.ok) {
-        this.scClientIdNegUntil = Date.now() + 180_000;
-        return null;
-      }
-      const html = await home.text();
-      const scriptUrls = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)]
-        .map(m => m[1])
-        .slice(-5)
-        .reverse();
-      if (!scriptUrls.length) {
-        this.scClientIdNegUntil = Date.now() + 180_000;
-        return null;
-      }
-      const found = await raceFirstTruthy(scriptUrls, async (scriptUrl) => {
-        try {
-          const jsResp = await this.fetchWithTimeout(scriptUrl, {}, 2000);
-          if (!jsResp.ok) return null;
-          const js = await jsResp.text();
-          const m = js.match(/client_id\s*:\s*"([a-zA-Z0-9_-]{20,40})"/);
-          return m && m[1] ? m[1] : null;
-        } catch (_) {
+    if (this.inFlightScClientId) return this.inFlightScClientId;
+
+    this.inFlightScClientId = (async () => {
+      try {
+        const home = await this.fetchWithTimeout('https://soundcloud.com', {}, 1700);
+        if (!home.ok) {
+          this.scClientIdNegUntil = Date.now() + 180_000;
           return null;
         }
-      });
-      if (found) {
-        this.scClientId = found;
-        this.scClientIdTs = Date.now();
-        this.scClientIdNegUntil = 0;
-        return this.scClientId;
-      }
-    } catch (_) {}
-    this.scClientIdNegUntil = Date.now() + 180_000;
-    return null;
+        const html = await home.text();
+        const scriptUrls = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)]
+          .map(m => m[1])
+          .slice(-5)
+          .reverse();
+        if (!scriptUrls.length) {
+          this.scClientIdNegUntil = Date.now() + 180_000;
+          return null;
+        }
+        const found = await raceFirstTruthy(scriptUrls, async (scriptUrl) => {
+          try {
+            const jsResp = await this.fetchWithTimeout(scriptUrl, {}, 1700);
+            if (!jsResp.ok) return null;
+            const js = await jsResp.text();
+            const m = js.match(/client_id\s*:\s*"([a-zA-Z0-9_-]{20,40})"/);
+            return m && m[1] ? m[1] : null;
+          } catch (_) {
+            return null;
+          }
+        });
+        if (found) {
+          this.scClientId = found;
+          this.scClientIdTs = Date.now();
+          this.scClientIdNegUntil = 0;
+          return this.scClientId;
+        }
+      } catch (_) {}
+      this.scClientIdNegUntil = Date.now() + 180_000;
+      return null;
+    })();
+
+    try {
+      return await this.inFlightScClientId;
+    } finally {
+      this.inFlightScClientId = null;
+    }
   }
 
   async searchSoundCloud(query, limit = 10) {
@@ -961,7 +1169,7 @@ class StreamingEngine {
       const resp = await this.fetchWithTimeout(
         `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(query)}&client_id=${cid}&limit=${limit}`,
         {},
-        3800
+        2100
       );
       if (!resp.ok) return [];
       const json = await resp.json();
@@ -1380,13 +1588,14 @@ class StreamingEngine {
     };
 
     const tasks = [
-      withSearchTimeout(this.searchYandex(trimmed, 14), 2400),
-      withSearchTimeout(this.searchHitmo(trimmed, 12), 2400),
-      withSearchTimeout(this.innerTube.searchMusicTracks(trimmed, 15), 2400),
-      withSearchTimeout(this.searchSaavn(trimmed, 8), 2000),
-      withSearchTimeout(this.searchSoundCloud(trimmed, 10), 2000),
-      new Promise(resolve => setTimeout(resolve, 550)).then(() =>
-        bucket.size >= 4 ? [] : withSearchTimeout(this.searchPiped(trimmed, 10), 1700)
+      withSearchTimeout(this.searchYandex(trimmed, 14), 1850),
+      withSearchTimeout(this.searchHitmo(trimmed, 12), 1850),
+      withSearchTimeout(this.innerTube.searchMusicTracks(trimmed, 15), 1850),
+      withSearchTimeout(this.searchSaavn(trimmed, 8), 1500),
+      withSearchTimeout(this.searchSoundCloud(trimmed, 10), 1500),
+      withSearchTimeout(this.searchAudius(trimmed, 6), 1500),
+      new Promise(resolve => setTimeout(resolve, 320)).then(() =>
+        bucket.size >= 3 ? [] : withSearchTimeout(this.searchPiped(trimmed, 10), 1350)
       )
     ];
 
@@ -1518,10 +1727,19 @@ class StreamingEngine {
 
     const dlKey = `${track.id}|${[...excludeSources].sort().join(',')}`;
     if (!forceRefresh && this.inFlightDownloads.has(dlKey)) {
-      return this.inFlightDownloads.get(dlKey);
+      const existing = this.inFlightDownloads.get(dlKey);
+      return opts?.waitForComplete ? existing.finishPromise : existing.earlyPromise;
     }
 
-    const work = (async () => {
+    let resolveEarly;
+    let rejectEarly;
+    const earlyPromise = new Promise((res, rej) => {
+      resolveEarly = res;
+      rejectEarly = rej;
+    });
+    let earlySettled = false;
+
+    const finishPromise = (async () => {
       const workingExclude = new Set(excludeSources);
       let lastError = null;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -1532,22 +1750,43 @@ class StreamingEngine {
           lastError = err;
           break;
         }
-        if (candidate?.isLocal) return candidate;
+        if (candidate?.isLocal) {
+          if (!earlySettled) {
+            earlySettled = true;
+            resolveEarly(candidate);
+          }
+          return candidate;
+        }
         if (!candidate?.audioUrl) break;
 
         if (Number(track.durationMs || 0) > 600_000) {
-          return toProxyStream(candidate);
+          const proxied = toProxyStream(candidate);
+          if (!earlySettled) {
+            earlySettled = true;
+            resolveEarly(proxied);
+          }
+          return proxied;
         }
 
-        const dlRes = await this._downloadCandidateToStreamCache(track, candidate, {
-          waitForComplete: !!opts?.waitForComplete
-        });
+        const { earlyPromise: chunkEarly, finishPromise: chunkFinish } = await this._downloadCandidateToStreamCacheDual(track, candidate);
+        const dlRes = await chunkEarly;
         if (dlRes.cached) {
           this.markSourceHealthy(candidate.source);
-          return dlRes.cached;
+          if (!earlySettled) {
+            earlySettled = true;
+            resolveEarly(dlRes.cached);
+          }
+          const finalRes = await chunkFinish;
+          if (finalRes.cached) return finalRes.cached;
+          throw new Error(finalRes.reason || 'Ошибка дозагрузки трека');
         }
         if (dlRes.tooLarge) {
-          return toProxyStream(candidate);
+          const proxied = toProxyStream(candidate);
+          if (!earlySettled) {
+            earlySettled = true;
+            resolveEarly(proxied);
+          }
+          return proxied;
         }
         this.markSourceFailed(candidate.source);
         this.resolvedCache.delete(track.id);
@@ -1555,15 +1794,26 @@ class StreamingEngine {
         if (candidate.source) workingExclude.add(candidate.source);
         lastError = new Error(dlRes.reason || 'Ошибка загрузки трека');
       }
-      throw lastError || new Error('Не удалось загрузить рабочий аудиопоток для этого трека');
+      const err = lastError || new Error('Не удалось загрузить рабочий аудиопоток для этого трека');
+      if (!earlySettled) {
+        earlySettled = true;
+        rejectEarly(err);
+      }
+      throw err;
     })();
 
-    this.inFlightDownloads.set(dlKey, work);
-    try {
-      return await work;
-    } finally {
-      this.inFlightDownloads.delete(dlKey);
-    }
+    // Prevent unhandled rejection when caller awaits only earlyPromise or vice versa
+    finishPromise.catch(() => {});
+    earlyPromise.catch(() => {});
+
+    this.inFlightDownloads.set(dlKey, { earlyPromise, finishPromise });
+    finishPromise.finally(() => {
+      if (this.inFlightDownloads.get(dlKey)?.finishPromise === finishPromise) {
+        this.inFlightDownloads.delete(dlKey);
+      }
+    });
+
+    return opts?.waitForComplete ? finishPromise : earlyPromise;
   }
 
   async _resolveStreamRace(track, excludeSources, settings) {
@@ -1576,16 +1826,14 @@ class StreamingEngine {
       racers.push({
         key: 'YANDEX_DIRECT',
         run: () => preferUncensored
-          ? new Promise(r => setTimeout(() => this.resolveYandexDirect(track.yandexId, quality, track.durationMs).then(r).catch(() => r(null)), 700))
+          ? new Promise(r => setTimeout(() => this.resolveYandexDirect(track.yandexId, quality, track.durationMs).then(r).catch(() => r(null)), 350))
           : this.resolveYandexDirect(track.yandexId, quality, track.durationMs)
       });
     }
     if (!excludeSources.has('HITMO') && !this.isSourceCoolingDown('HITMO')) {
       racers.push({
         key: 'HITMO',
-        run: () => preferUncensored
-          ? new Promise(r => setTimeout(() => this.resolveHitmo(track.artist, track.title, track.durationMs).then(r).catch(() => r(null)), 250))
-          : this.resolveHitmo(track.artist, track.title, track.durationMs)
+        run: () => this.resolveHitmo(track.artist, track.title, track.durationMs)
       });
     }
     const nativeYtId = (track.source === 'YTDLP' || track.source === 'INNERTUBE' || track.source === 'PIPED' || String(track.id || '').startsWith('yt_'))
@@ -1640,7 +1888,7 @@ class StreamingEngine {
     // Stagger yt-dlp fallback cleanly behind fast InnerTube HTTP API
     const ytAbort = new AbortController();
     if (!excludeSources.has('YTDLP')) {
-      const ytDelayMs = (this.isSourceCoolingDown('INNERTUBE') || excludeSources.has('INNERTUBE')) ? 0 : 950;
+      const ytDelayMs = (this.isSourceCoolingDown('INNERTUBE') || excludeSources.has('INNERTUBE')) ? 0 : 850;
       racers.push({
         key: 'YTDLP',
         run: () => new Promise((resolve) => {
@@ -1684,7 +1932,7 @@ class StreamingEngine {
               return null;
             })
         ),
-        20000
+        12000
       );
     } finally {
       ytAbort.abort();

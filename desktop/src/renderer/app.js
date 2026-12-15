@@ -374,7 +374,7 @@ async function startMyWave(overridePlaylistId = undefined) {
     const fallbackTracks = [...state.likedTracks, ...state.chartTracks, ...state.localTracks];
     const waveFeedback = await window.qwsturs.getWaveFeedback().catch(() => ({}));
 
-    let rotorSession = null;
+    let rotorPromise = null;
     if (!state.settings.offlineModeOnly && state.session?.isYandexConnected) {
       const seeds = [];
       if (sourcePl && sourcePl.yandexKind && sourcePl.yandexOwnerUid) {
@@ -382,15 +382,20 @@ async function startMyWave(overridePlaylistId = undefined) {
       } else {
         seeds.push('user:onyourwave');
       }
-      rotorSession = await window.qwsturs.createWaveSession({
+      rotorPromise = window.qwsturs.createWaveSession({
         seeds,
         mood: waveCfg.mood || 'default',
         novelty: waveCfg.novelty || 'balanced',
         language: waveCfg.language || 'all'
+      }).then((sess) => {
+        state.rotorSessionId = sess?.radioSessionId || null;
+        state.rotorBatchId = sess?.batchId || null;
+        return sess;
       }).catch(() => null);
+    } else {
+      state.rotorSessionId = null;
+      state.rotorBatchId = null;
     }
-    state.rotorSessionId = rotorSession?.radioSessionId || null;
-    state.rotorBatchId = rotorSession?.batchId || null;
 
     if (!state.previousWaveIds) state.previousWaveIds = [];
     if (state.isWaveMode && state.queue.length) {
@@ -405,11 +410,29 @@ async function startMyWave(overridePlaylistId = undefined) {
       ...state.previousWaveIds
     ]);
 
-    const generated = await generateWaveTracks({
+    let startedEarly = false;
+    const onInitialReady = (initialWave) => {
+      if (startedEarly || !initialWave || !initialWave.length) return;
+      startedEarly = true;
+      state.isWaveMode = true;
+      state.isBuildingWave = false;
+      if (state.view === 'home') renderCurrentView(false);
+      if (state.rotorSessionId) {
+        window.qwsturs.sendWaveFeedback({
+          radioSessionId: state.rotorSessionId,
+          eventType: 'radioStarted',
+          batchId: state.rotorBatchId
+        }).catch(() => {});
+      }
+      showToast(sourcePl ? `Волна по «${sourcePl.title}»` : `Моя волна · ${moodObj.label}`);
+      playQueue(initialWave, 0, true, true).catch(() => {});
+    };
+
+    const trailingOrFull = await generateWaveTracks({
       seedTracks,
       fallbackTracks,
       likedTracks: state.likedTracks,
-      rotorTracks: rotorSession?.tracks || [],
+      rotorPromise,
       waveFeedback,
       waveConfig: {
         ...waveCfg,
@@ -420,24 +443,41 @@ async function startMyWave(overridePlaylistId = undefined) {
       excludeIds: combinedExcludeIds,
       fetchOnlineFn: (q) => window.qwsturs.searchOnlineSnapshot(q),
       offlineOnly: !!state.settings.offlineModeOnly,
-      targetSize: 22
+      targetSize: 22,
+      onInitialReady
     });
 
-    if (!generated.length) {
-      showToast('Не удалось собрать волну — добавьте треки или включите сеть');
-      return;
+    if (!startedEarly) {
+      if (!trailingOrFull.length) {
+        showToast('Не удалось собрать волну — добавьте треки или включите сеть');
+        return;
+      }
+      state.isWaveMode = true;
+      if (state.rotorSessionId) {
+        window.qwsturs.sendWaveFeedback({
+          radioSessionId: state.rotorSessionId,
+          eventType: 'radioStarted',
+          batchId: state.rotorBatchId
+        }).catch(() => {});
+      }
+      showToast(sourcePl ? `Волна по «${sourcePl.title}»` : `Моя волна · ${moodObj.label}`);
+      await playQueue(trailingOrFull, 0, true, true);
+    } else if (trailingOrFull.length && state.isWaveMode) {
+      const existingIds = new Set(state.queue.map(t => t.id));
+      const extras = trailingOrFull.filter(t => t?.id && !existingIds.has(t.id));
+      if (extras.length) {
+        state.queue = [...state.queue, ...extras];
+        renderDrawerContent();
+        const upcoming = [];
+        for (let step = 1; step <= 3; step++) {
+          const idx = state.currentIndex + step;
+          if (idx < state.queue.length) upcoming.push(state.queue[idx]);
+        }
+        if (upcoming.length) {
+          window.qwsturs.prefetchQueue(upcoming).catch(() => {});
+        }
+      }
     }
-
-    state.isWaveMode = true;
-    if (state.rotorSessionId) {
-      window.qwsturs.sendWaveFeedback({
-        radioSessionId: state.rotorSessionId,
-        eventType: 'radioStarted',
-        batchId: state.rotorBatchId
-      }).catch(() => {});
-    }
-    showToast(sourcePl ? `Волна по «${sourcePl.title}»` : `Моя волна · ${moodObj.label}`);
-    await playQueue(generated, 0, true, true);
   } finally {
     state.isBuildingWave = false;
     if (state.view === 'home') renderCurrentView(false);
@@ -636,6 +676,16 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
     state.sourceLabel = resolved.sourceLabel || 'Онлайн';
     updatePlayerChrome();
 
+    // Immediately kick off multithreaded next-3-track preload in parallel with starting audio
+    const upcomingNow = [];
+    for (let step = 1; step <= 3; step++) {
+      const idx = state.currentIndex + step;
+      if (idx < state.queue.length) upcomingNow.push(state.queue[idx]);
+    }
+    if (upcomingNow.length) {
+      window.qwsturs.prefetchQueue(upcomingNow).catch(() => {});
+    }
+
     armPlaybackWatchdog(attemptId);
     await audio.playUrl(playUrl, track, { useCrossfade: isAutoCrossfade && useCrossfade });
     if (attemptId !== state.playAttemptId) {
@@ -662,15 +712,6 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
     window.qwsturs.markPlayed(track).catch(() => {});
     window.qwsturs.notifyTrackChanged(track).catch(() => {});
     syncTrayState();
-
-    const upcoming = [];
-    for (let step = 1; step <= 3; step++) {
-      const idx = state.currentIndex + step;
-      if (idx < state.queue.length) upcoming.push(state.queue[idx]);
-    }
-    if (upcoming.length) {
-      window.qwsturs.prefetchQueue(upcoming).catch(() => {});
-    }
   } catch (err) {
     if (attemptId !== state.playAttemptId) return;
     const src = state.lastResolvedSource;
@@ -2095,18 +2136,21 @@ async function handleGlobalClick(e) {
     const waveConfig = { ...(state.settings.waveConfig || {}), mood: ui.dataset.mood };
     state.settings = await window.qwsturs.updateSettings({ waveConfig });
     renderCurrentView(false);
+    if (state.isWaveMode && !state.isBuildingWave) startMyWave();
     return;
   }
   if (action === 'wave-novelty') {
     const waveConfig = { ...(state.settings.waveConfig || {}), novelty: ui.dataset.val };
     state.settings = await window.qwsturs.updateSettings({ waveConfig });
     renderCurrentView(false);
+    if (state.isWaveMode && !state.isBuildingWave) startMyWave();
     return;
   }
   if (action === 'wave-lang') {
     const waveConfig = { ...(state.settings.waveConfig || {}), language: ui.dataset.val };
     state.settings = await window.qwsturs.updateSettings({ waveConfig });
     renderCurrentView(false);
+    if (state.isWaveMode && !state.isBuildingWave) startMyWave();
     return;
   }
   if (action === 'wave-exclude-liked') {
@@ -2114,6 +2158,7 @@ async function handleGlobalClick(e) {
     const waveConfig = { ...(state.settings.waveConfig || {}), excludeLiked: !cur };
     state.settings = await window.qwsturs.updateSettings({ waveConfig });
     renderCurrentView(false);
+    if (state.isWaveMode && !state.isBuildingWave) startMyWave();
     return;
   }
   if (action === 'wave-source') {

@@ -152,38 +152,73 @@ class YtInnerTubeClient {
   async searchMusicTracks(query, limit = 15) {
     const cleanQ = String(query || '').trim();
     if (!cleanQ) return [];
-    try {
-      const resp = await this.fetchWithTimeout('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
-        method: 'POST',
-        headers: {
-          'User-Agent': WEB_UA,
-          Origin: 'https://music.youtube.com',
-          Referer: 'https://music.youtube.com/',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          query: cleanQ,
-          params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
-          context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
-        })
-      }, 2200);
-      if (!resp.ok) return [];
-      const j = await resp.json();
-      const raw = [];
-      collectMusicItems(j, raw, limit);
-      return raw.map(it => ({
-        id: `yt_${it.videoId}`,
-        youtubeVideoId: it.videoId,
-        title: it.title,
-        artist: it.artist || 'YouTube Music',
-        album: 'YouTube Music',
-        durationMs: it.durationMs || 0,
-        coverUrl: `https://i.ytimg.com/vi/${it.videoId}/hqdefault.jpg`,
-        source: 'INNERTUBE'
-      }));
-    } catch (_) {
-      return [];
-    }
+    const musicTask = (async () => {
+      try {
+        const resp = await this.fetchWithTimeout('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'User-Agent': WEB_UA,
+            Origin: 'https://music.youtube.com',
+            Referer: 'https://music.youtube.com/',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            query: cleanQ,
+            params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
+            context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
+          })
+        }, 1850);
+        if (!resp.ok) return [];
+        const j = await resp.json();
+        const raw = [];
+        collectMusicItems(j, raw, limit);
+        return raw.map(it => ({
+          id: `yt_${it.videoId}`,
+          youtubeVideoId: it.videoId,
+          title: it.title,
+          artist: it.artist || 'YouTube Music',
+          album: 'YouTube Music',
+          durationMs: it.durationMs || 0,
+          coverUrl: `https://i.ytimg.com/vi/${it.videoId}/hqdefault.jpg`,
+          source: 'INNERTUBE'
+        }));
+      } catch (_) {
+        return [];
+      }
+    })();
+
+    const webTask = (async () => {
+      try {
+        const resp = await this.fetchWithTimeout('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+          method: 'POST',
+          headers: { 'User-Agent': WEB_UA, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            query: cleanQ,
+            context: { client: { clientName: 'WEB', clientVersion: '2.20250310.01.00', hl: 'ru', gl: 'RU' } }
+          })
+        }, 1850);
+        if (!resp.ok) return [];
+        const j = await resp.json();
+        const raw = [];
+        collectVideoItems(j, raw, limit);
+        return raw.map(it => ({
+          id: `yt_${it.videoId}`,
+          youtubeVideoId: it.videoId,
+          title: it.title,
+          artist: it.artist || 'YouTube',
+          album: 'YouTube',
+          durationMs: it.durationMs || 0,
+          coverUrl: `https://i.ytimg.com/vi/${it.videoId}/hqdefault.jpg`,
+          source: 'INNERTUBE'
+        }));
+      } catch (_) {
+        return [];
+      }
+    })();
+
+    const mRes = await musicTask;
+    if (mRes.length > 0) return mRes;
+    return await webTask;
   }
 
   async findBestVideoId(artist, title, cleanA, cleanT, durationMs) {
@@ -207,7 +242,7 @@ class YtInnerTubeClient {
         params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
         context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
       })
-    }, 3600)
+    }, 2400)
       .then(r => (r.ok ? r.json() : null))
       .then(j => {
         const list = [];
@@ -223,7 +258,7 @@ class YtInnerTubeClient {
         query,
         context: { client: { clientName: 'WEB', clientVersion: '2.20250310.01.00', hl: 'ru', gl: 'RU' } }
       })
-    }, 3600)
+    }, 2400)
       .then(r => (r.ok ? r.json() : null))
       .then(j => {
         const list = [];
@@ -269,7 +304,7 @@ class YtInnerTubeClient {
             racyCheckOk: true,
             context: { client: { clientName: p.name, clientVersion: p.version, hl: 'ru', gl: 'RU', ...p.clientFields } }
           })
-        }, 3200);
+        }, 2400);
         if (!resp.ok) return null;
         const json = await resp.json();
         if (json?.playabilityStatus?.status !== 'OK') return null;

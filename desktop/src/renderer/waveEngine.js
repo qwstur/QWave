@@ -176,12 +176,14 @@ export async function generateWaveTracks({
   fallbackTracks = [],
   likedTracks = [],
   rotorTracks = [],
+  rotorPromise = null,
   waveFeedback = {},
   waveConfig = {},
   excludeIds = new Set(),
   fetchOnlineFn = null,
   offlineOnly = false,
-  targetSize = 20
+  targetSize = 20,
+  onInitialReady = null
 }) {
   const cfg = {
     mood: 'default',
@@ -238,26 +240,22 @@ export async function generateWaveTracks({
     usedKeys.add(normTrackKey(t));
   }
 
-  // Prefer official Yandex Rotor v2 personalized tracks first when available
   const rotorAccepted = [];
-  for (const rTrack of filterByLanguage(rotorTracks || [], cfg.language)) {
-    if (!isAllowedCandidate(rTrack)) continue;
-    const key = normTrackKey(rTrack);
-    if (usedIds.has(rTrack.id) || usedKeys.has(key)) continue;
-    usedIds.add(rTrack.id);
-    usedKeys.add(key);
-    rotorAccepted.push(rTrack);
-  }
+  const acceptRotorList = (list) => {
+    for (const rTrack of filterByLanguage(list || [], cfg.language)) {
+      if (!isAllowedCandidate(rTrack)) continue;
+      const key = normTrackKey(rTrack);
+      if (usedIds.has(rTrack.id) || usedKeys.has(key)) continue;
+      usedIds.add(rTrack.id);
+      usedKeys.add(key);
+      rotorAccepted.push(rTrack);
+    }
+  };
+  acceptRotorList(rotorTracks);
 
-  let discovered = [];
-  if (!offlineOnly && rotorAccepted.length < Math.ceil(targetSize * 0.6) && typeof fetchOnlineFn === 'function') {
-    const queries = buildWaveQueries(profile, cfg);
-    const batches = await Promise.all(
-      queries.map(q => fetchOnlineFn(q).catch(() => []))
-    );
-    const rawPool = batches.flat();
-    const langPool = filterByLanguage(rawPool, cfg.language);
-
+  const discovered = [];
+  const scoreAndAcceptOnline = (rawList) => {
+    const langPool = filterByLanguage(rawList || [], cfg.language);
     const scoredCandidates = [];
     for (const cand of langPool) {
       if (!isAllowedCandidate(cand)) continue;
@@ -279,7 +277,6 @@ export async function generateWaveTracks({
       scoredCandidates.push({ cand, score });
     }
     scoredCandidates.sort((a, b) => b.score - a.score);
-    // Enforce max 2 tracks per artist so wave always features diverse artists
     const artistCount = new Map();
     for (const { cand } of scoredCandidates) {
       const primary = (splitArtists(cand.artist)[0] || '').toLowerCase();
@@ -288,14 +285,70 @@ export async function generateWaveTracks({
       if (primary) artistCount.set(primary, cnt + 1);
       discovered.push(cand);
     }
+  };
+
+  let initialEmitted = false;
+  const emittedIds = new Set();
+
+  const tryEmitEarly = (force = false) => {
+    if (initialEmitted || typeof onInitialReady !== 'function') return;
+    const poolSoFar = [...rotorAccepted, ...discovered, ...chosenAnchors].filter(t => t && !emittedIds.has(t.id));
+    if (poolSoFar.length >= 6 || (force && poolSoFar.length >= 1)) {
+      initialEmitted = true;
+      const takeNow = poolSoFar.slice(0, targetSize);
+      for (const t of takeNow) emittedIds.add(t.id);
+      const initialWave = interleaveWithoutArtistClumping(pickRandomSubset(takeNow, takeNow.length));
+      onInitialReady(initialWave);
+    }
+  };
+
+  if (rotorAccepted.length >= 6) {
+    tryEmitEarly(false);
   }
 
-  // Put fresh discoveries & Yandex Rotor FIRST, sprinkling only a few familiar anchors
-  const needed = Math.max(0, targetSize - chosenAnchors.length - rotorAccepted.length);
-  const pickedDiscovered = discovered.slice(0, needed);
-  const combined = [...rotorAccepted, ...pickedDiscovered, ...chosenAnchors];
+  const pendingTasks = [];
+  if (!offlineOnly && rotorPromise && typeof rotorPromise.then === 'function') {
+    pendingTasks.push(
+      Promise.resolve(rotorPromise)
+        .then((session) => {
+          acceptRotorList(session?.tracks || []);
+          tryEmitEarly(false);
+        })
+        .catch(() => {})
+    );
+  }
 
-  if (combined.length < targetSize) {
+  if (!offlineOnly && typeof fetchOnlineFn === 'function') {
+    const queries = buildWaveQueries(profile, cfg);
+    for (const q of queries) {
+      pendingTasks.push(
+        Promise.resolve(fetchOnlineFn(q))
+          .then((list) => {
+            scoreAndAcceptOnline(list);
+            tryEmitEarly(false);
+          })
+          .catch(() => {})
+      );
+    }
+  }
+
+  if (pendingTasks.length) {
+    const graceTimer = typeof onInitialReady === 'function'
+      ? setTimeout(() => tryEmitEarly(true), 950)
+      : null;
+    await Promise.allSettled(pendingTasks);
+    if (graceTimer) clearTimeout(graceTimer);
+  }
+
+  const remainingRotor = rotorAccepted.filter(t => !emittedIds.has(t.id));
+  const remainingDiscovered = discovered.filter(t => !emittedIds.has(t.id));
+  const remainingAnchors = chosenAnchors.filter(t => !emittedIds.has(t.id));
+
+  const targetRemaining = Math.max(0, targetSize - emittedIds.size);
+  const pickedDiscovered = remainingDiscovered.slice(0, Math.max(0, targetRemaining - remainingRotor.length - remainingAnchors.length));
+  const combined = [...remainingRotor, ...pickedDiscovered, ...remainingAnchors];
+
+  if (!initialEmitted && combined.length < targetSize) {
     const extraPool = filterByLanguage([...baseSeed, ...fallbackTracks], cfg.language)
       .filter(t => !usedIds.has(t.id) && !usedKeys.has(normTrackKey(t)) && isAllowedCandidate(t));
     for (const extra of pickRandomSubset(extraPool, targetSize - combined.length)) {
@@ -305,6 +358,5 @@ export async function generateWaveTracks({
     }
   }
 
-  // Shuffle then spread out identical artists so consecutive tracks vary naturally
   return interleaveWithoutArtistClumping(pickRandomSubset(combined, combined.length));
 }
