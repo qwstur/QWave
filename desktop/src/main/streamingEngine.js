@@ -99,13 +99,14 @@ class StreamingEngine {
     return crypto.createHash('sha256').update(String(trackId || '')).digest('hex').slice(0, 24);
   }
 
-  _deleteCachedStreamFiles(trackId) {
+  _deleteCachedStreamFiles(trackId, includePartFiles = true) {
     const dir = this.store.getStreamCacheDir?.();
     if (!dir || !fs.existsSync(dir)) return;
     const prefix = `${this._trackHash(trackId)}__`;
     try {
       for (const name of fs.readdirSync(dir)) {
         if (name.startsWith(prefix)) {
+          if (!includePartFiles && name.endsWith('.part')) continue;
           try { fs.unlinkSync(path.join(dir, name)); } catch (_) {}
         }
       }
@@ -195,23 +196,23 @@ class StreamingEngine {
     } catch (_) {}
   }
 
-  async _fetchAudioStreamResponse(candidate) {
-    const hdrs = { 'User-Agent': WEB_UA, ...(candidate.headers || {}) };
+  async _fetchAudioStreamResponse(candidate, extraHeaders = {}, signal = undefined) {
+    const hdrs = { 'User-Agent': WEB_UA, ...(candidate.headers || {}), ...(extraHeaders || {}) };
     if (candidate.usedProxyUrl) {
       try {
         const pResp = await fetchViaHttpProxy(candidate.audioUrl, candidate.usedProxyUrl, hdrs);
-        if (pResp && pResp.ok && pResp.body) return pResp;
+        if (pResp && (pResp.ok || pResp.status === 206) && pResp.body) return pResp;
       } catch (_) {}
     }
     let resp = null;
     try {
-      resp = await appFetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow' });
+      resp = await appFetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal });
     } catch (_) {
       resp = null;
     }
     if (!resp || (!resp.ok && resp.status >= 400)) {
       try {
-        resp = await globalThis.fetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow' });
+        resp = await globalThis.fetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal });
       } catch (_) {
         resp = null;
       }
@@ -232,178 +233,12 @@ class StreamingEngine {
   }
 
   async _downloadCandidateToStreamCache(track, candidate, { waitForComplete = true } = {}) {
-    const dir = this.store.getStreamCacheDir?.();
-    if (!dir) return { failed: true, reason: 'Missing stream cache directory' };
-    fs.mkdirSync(dir, { recursive: true });
-
-    const resp = await this._fetchAudioStreamResponse(candidate);
-    if (!resp || !resp.ok || !resp.body) {
-      return { failed: true, reason: `HTTP ${resp?.status || 'network'}` };
-    }
-    const contentType = (resp.headers.get('content-type') || candidate.mimeType || '').toLowerCase();
-    if (contentType.includes('text/html') || contentType.includes('mpegurl')) {
-      try { resp.body?.cancel?.(); } catch (_) {}
-      return { failed: true, reason: `Unsupported content type: ${contentType}` };
-    }
-    const expectedLen = Number(resp.headers.get('content-length')) || 0;
-    if (expectedLen > MAX_CACHEABLE_TRACK_BYTES) {
-      try { resp.body?.cancel?.(); } catch (_) {}
-      return { tooLarge: true };
-    }
-    const minBytes = Number(track.durationMs || 0) >= 75_000 ? MIN_LONG_TRACK_BYTES : 16_384;
-    if (expectedLen > 0 && expectedLen < minBytes) {
-      try { resp.body?.cancel?.(); } catch (_) {}
-      return { failed: true, reason: `Incomplete or 30s preview (${expectedLen} bytes)` };
-    }
-
-    const ext = contentType.includes('webm') ? 'webm'
-      : contentType.includes('mp4') || contentType.includes('aac') || candidate.audioUrl.includes('.m4a') ? 'm4a'
-      : contentType.includes('ogg') ? 'ogg'
-      : contentType.includes('flac') ? 'flac'
-      : 'mp3';
-    const hash = this._trackHash(track.id);
-    const sourceTag = String(candidate.source || 'ONLINE').replace(/[^a-zA-Z0-9_]/g, '_');
-    const sessionKey = `${hash}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const partPath = path.join(dir, `${hash}__${sourceTag}_${Date.now()}.part`);
-    const outPath = path.join(dir, `${hash}__${sourceTag}.${ext}`);
-    const mimeType = guessMimeFromPath(outPath);
-
-    const session = {
-      key: sessionKey,
-      partPath,
-      outPath: null,
-      mimeType,
-      bytesWritten: 0,
-      expectedLen,
-      isFinished: false,
-      error: null,
-      createdAt: Date.now()
-    };
-    this.activeCacheSessions.set(sessionKey, session);
-
-    const START_READY_BYTES = 64 * 1024;
-    let settleEarly;
-    const earlyPromise = new Promise((resolve) => { settleEarly = resolve; });
-    let earlySettled = false;
-
-    const finishTask = (async () => {
-      let writer = null;
-      let received = 0;
-      const reader = resp.body.getReader();
-      try {
-        writer = fs.createWriteStream(partPath);
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          received += value.length;
-          if (received > MAX_CACHEABLE_TRACK_BYTES) {
-            try { await reader.cancel(); } catch (_) {}
-            try { writer.destroy(); } catch (_) {}
-            try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
-            session.error = 'TooLarge';
-            session.isFinished = true;
-            if (!earlySettled) {
-              earlySettled = true;
-              settleEarly({ tooLarge: true });
-            }
-            return { tooLarge: true };
-          }
-          if (!writer.write(Buffer.from(value))) {
-            await new Promise(res => writer.once('drain', res));
-          }
-          session.bytesWritten = received;
-          if (!waitForComplete && !earlySettled && received >= START_READY_BYTES) {
-            earlySettled = true;
-            settleEarly({
-              cached: {
-                isLocal: true,
-                isTempCache: true,
-                localFilePath: outPath,
-                audioUrl: `qwsturs-media://cache?key=${encodeURIComponent(sessionKey)}`,
-                source: candidate.source,
-                sourceLabel: candidate.sourceLabel,
-                mimeType,
-                youtubeVideoId: candidate.youtubeVideoId || track.youtubeVideoId || null
-              }
-            });
-          }
-        }
-        await new Promise((res, rej) => {
-          writer.end(() => res());
-          writer.on('error', rej);
-        });
-      } catch (err) {
-        try { writer?.destroy?.(); } catch (_) {}
-        try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
-        session.error = err.message || 'Download aborted';
-        session.isFinished = true;
-        if (!earlySettled) {
-          earlySettled = true;
-          settleEarly({ failed: true, reason: session.error });
-        }
-        return { failed: true, reason: session.error };
-      }
-
-      if (expectedLen > 0 && received < expectedLen) {
-        try { fs.unlinkSync(partPath); } catch (_) {}
-        session.error = `Truncated download (${received}/${expectedLen})`;
-        session.isFinished = true;
-        if (!earlySettled) {
-          earlySettled = true;
-          settleEarly({ failed: true, reason: session.error });
-        }
-        return { failed: true, reason: session.error };
-      }
-      if (received < minBytes) {
-        try { fs.unlinkSync(partPath); } catch (_) {}
-        session.error = `Incomplete or 30s preview (${received} bytes)`;
-        session.isFinished = true;
-        if (!earlySettled) {
-          earlySettled = true;
-          settleEarly({ failed: true, reason: session.error });
-        }
-        return { failed: true, reason: session.error };
-      }
-
-      this._deleteCachedStreamFiles(track.id);
-      fs.renameSync(partPath, outPath);
-      session.outPath = outPath;
-      session.bytesWritten = received;
-      session.isFinished = true;
-      this._pruneStreamCacheIfNeeded();
-
-      // Prune finished sessions older than 20 minutes
-      const cutoff = Date.now() - 20 * 60_000;
-      for (const [k, s] of this.activeCacheSessions) {
-        if (s.isFinished && s.createdAt < cutoff) this.activeCacheSessions.delete(k);
-      }
-
-      const finalResult = {
-        cached: {
-          isLocal: true,
-          isTempCache: true,
-          localFilePath: outPath,
-          audioUrl: `qwsturs-media://local?path=${encodeURIComponent(outPath)}`,
-          source: candidate.source,
-          sourceLabel: candidate.sourceLabel,
-          mimeType,
-          youtubeVideoId: candidate.youtubeVideoId || track.youtubeVideoId || null
-        }
-      };
-      if (!earlySettled) {
-        earlySettled = true;
-        settleEarly(finalResult);
-      }
-      return finalResult;
-    })();
-
-    return waitForComplete
-      ? finishTask
-      : earlyPromise.then((res) => {
-          // Keep finishTask alive in the background without unhandled rejection warnings
-          finishTask.catch(() => {});
-          return res;
-        });
+    const { earlyPromise, finishPromise } = await this._downloadCandidateToStreamCacheDual(track, candidate);
+    if (waitForComplete) return finishPromise;
+    return earlyPromise.then((res) => {
+      finishPromise.catch(() => {});
+      return res;
+    });
   }
 
   async _downloadCandidateToStreamCacheDual(track, candidate) {
@@ -417,29 +252,31 @@ class StreamingEngine {
     fs.mkdirSync(dir, { recursive: true });
 
     const finishPromise = (async () => {
-      const resp = await this._fetchAudioStreamResponse(candidate);
-      if (!resp || !resp.ok || !resp.body) {
-        const fail = { failed: true, reason: `HTTP ${resp?.status || 'network'}` };
+      const firstResp = await this._fetchAudioStreamResponse(candidate);
+      if (!firstResp || (!firstResp.ok && firstResp.status !== 206) || !firstResp.body) {
+        const fail = { failed: true, reason: `HTTP ${firstResp?.status || 'network'}` };
         settleEarly(fail);
         return fail;
       }
-      const contentType = (resp.headers.get('content-type') || candidate.mimeType || '').toLowerCase();
+      const contentType = (firstResp.headers.get('content-type') || candidate.mimeType || '').toLowerCase();
       if (contentType.includes('text/html') || contentType.includes('mpegurl')) {
-        try { resp.body?.cancel?.(); } catch (_) {}
+        try { firstResp.body?.cancel?.(); } catch (_) {}
         const fail = { failed: true, reason: `Unsupported content type: ${contentType}` };
         settleEarly(fail);
         return fail;
       }
-      const expectedLen = Number(resp.headers.get('content-length')) || 0;
+      const cr0 = firstResp.headers.get('content-range') || '';
+      const totalFromCr0 = cr0.includes('/') ? Number(cr0.split('/').pop()) : 0;
+      let expectedLen = totalFromCr0 > 0 ? totalFromCr0 : (Number(firstResp.headers.get('content-length')) || 0);
       if (expectedLen > MAX_CACHEABLE_TRACK_BYTES) {
-        try { resp.body?.cancel?.(); } catch (_) {}
+        try { firstResp.body?.cancel?.(); } catch (_) {}
         const large = { tooLarge: true };
         settleEarly(large);
         return large;
       }
       const minBytes = Number(track.durationMs || 0) >= 75_000 ? MIN_LONG_TRACK_BYTES : 16_384;
       if (expectedLen > 0 && expectedLen < minBytes) {
-        try { resp.body?.cancel?.(); } catch (_) {}
+        try { firstResp.body?.cancel?.(); } catch (_) {}
         const fail = { failed: true, reason: `Incomplete or 30s preview (${expectedLen} bytes)` };
         settleEarly(fail);
         return fail;
@@ -472,27 +309,26 @@ class StreamingEngine {
 
       const START_READY_BYTES = 64 * 1024;
       let earlySettled = false;
-      let writer = null;
+      let writer = fs.createWriteStream(partPath);
       let received = 0;
-      const reader = resp.body.getReader();
 
-      try {
-        writer = fs.createWriteStream(partPath);
+      const pumpStream = async (resp) => {
+        const reader = resp.body.getReader();
         while (true) {
-          const { done, value } = await reader.read();
+          let readTimer = null;
+          const { done, value } = await Promise.race([
+            reader.read(),
+            new Promise((_, rej) => {
+              readTimer = setTimeout(() => rej(new Error('Chunk read stall')), 12_000);
+            })
+          ]).finally(() => {
+            if (readTimer) clearTimeout(readTimer);
+          });
           if (done) break;
           received += value.length;
           if (received > MAX_CACHEABLE_TRACK_BYTES) {
             try { await reader.cancel(); } catch (_) {}
-            try { writer.destroy(); } catch (_) {}
-            try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
-            session.error = 'TooLarge';
-            session.isFinished = true;
-            if (!earlySettled) {
-              earlySettled = true;
-              settleEarly({ tooLarge: true });
-            }
-            return { tooLarge: true };
+            throw Object.assign(new Error('TooLarge'), { isTooLarge: true });
           }
           if (!writer.write(Buffer.from(value))) {
             await new Promise(res => writer.once('drain', res));
@@ -514,6 +350,39 @@ class StreamingEngine {
             });
           }
         }
+      };
+
+      try {
+        try {
+          await pumpStream(firstResp);
+        } catch (firstErr) {
+          if (firstErr?.isTooLarge) throw firstErr;
+          if (received <= 0) throw firstErr;
+        }
+
+        // Automatically resume via HTTP Range if YouTube/CDN drops or throttles mid-track (e.g. ~1MB/60s cut)
+        for (let seg = 0; seg < 8 && expectedLen > 0 && received < expectedLen; seg++) {
+          const rangeEnd = Math.min(expectedLen - 1, received + 2 * 1024 * 1024 - 1);
+          const segAbort = new AbortController();
+          const segResp = await this._fetchAudioStreamResponse(
+            candidate,
+            { Range: `bytes=${received}-${rangeEnd}` },
+            segAbort.signal
+          );
+          if (!segResp || segResp.status !== 206 || !segResp.body) {
+            try { segResp?.body?.cancel?.(); } catch (_) {}
+            break;
+          }
+          const beforeSeg = received;
+          try {
+            await pumpStream(segResp);
+          } catch (segErr) {
+            try { segAbort.abort(); } catch (_) {}
+            if (segErr?.isTooLarge) throw segErr;
+            if (received <= beforeSeg) break;
+          }
+        }
+
         await new Promise((res, rej) => {
           writer.end(() => res());
           writer.on('error', rej);
@@ -521,6 +390,15 @@ class StreamingEngine {
       } catch (err) {
         try { writer?.destroy?.(); } catch (_) {}
         try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch (_) {}
+        if (err?.isTooLarge) {
+          session.error = 'TooLarge';
+          session.isFinished = true;
+          if (!earlySettled) {
+            earlySettled = true;
+            settleEarly({ tooLarge: true });
+          }
+          return { tooLarge: true };
+        }
         session.error = err.message || 'Download aborted';
         session.isFinished = true;
         if (!earlySettled) {
@@ -551,7 +429,7 @@ class StreamingEngine {
         return { failed: true, reason: session.error };
       }
 
-      this._deleteCachedStreamFiles(track.id);
+      this._deleteCachedStreamFiles(track.id, false);
       fs.renameSync(partPath, outPath);
       session.outPath = outPath;
       session.bytesWritten = received;
@@ -1725,10 +1603,12 @@ class StreamingEngine {
       return candidate?.isLocal ? candidate : toProxyStream(candidate);
     }
 
+    const waitForComplete = opts?.waitForComplete !== false;
+
     const dlKey = `${track.id}|${[...excludeSources].sort().join(',')}`;
     if (!forceRefresh && this.inFlightDownloads.has(dlKey)) {
       const existing = this.inFlightDownloads.get(dlKey);
-      return opts?.waitForComplete ? existing.finishPromise : existing.earlyPromise;
+      return waitForComplete ? existing.finishPromise : existing.earlyPromise;
     }
 
     let resolveEarly;
@@ -1813,7 +1693,7 @@ class StreamingEngine {
       }
     });
 
-    return opts?.waitForComplete ? finishPromise : earlyPromise;
+    return waitForComplete ? finishPromise : earlyPromise;
   }
 
   async _resolveStreamRace(track, excludeSources, settings) {

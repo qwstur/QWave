@@ -247,7 +247,7 @@ export class DesktopAudioEngine {
     this._setMediaSessionPlaybackState('paused');
   }
 
-  async playUrl(url, track, { useCrossfade = true } = {}) {
+  async playUrl(url, track, { useCrossfade = true, startTimeMs = 0 } = {}) {
     this._ensureGraph();
     if (this.ctx && this.ctx.state === 'suspended') {
       await this.ctx.resume().catch(() => {});
@@ -275,7 +275,20 @@ export class DesktopAudioEngine {
     newDeck.audio.src = url;
     newDeck.audio.playbackRate = this.playbackRate;
     newDeck.url = url;
-    newDeck.audio.currentTime = 0;
+    const targetSec = startTimeMs > 0 ? startTimeMs / 1000 : 0;
+    if (targetSec > 0) {
+      const applyResumeSeek = () => {
+        if (this._playSeq !== seq) return;
+        const dur = Number.isFinite(newDeck.audio.duration) ? newDeck.audio.duration : 0;
+        if (dur <= 0 || targetSec < dur) {
+          try { newDeck.audio.currentTime = targetSec; } catch (_) {}
+        }
+      };
+      if (newDeck.audio.readyState >= 1) applyResumeSeek();
+      else newDeck.audio.addEventListener('loadedmetadata', applyResumeSeek, { once: true });
+    } else {
+      newDeck.audio.currentTime = 0;
+    }
 
     this.activeIdx = newIdx;
     this.crossfadeTriggeredForUrl = null;

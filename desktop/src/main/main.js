@@ -323,7 +323,7 @@ function registerMediaProtocol() {
         let closed = false;
         const bodyStream = new ReadableStream({
           async pull(controller) {
-            const deadline = Date.now() + 12_000;
+            let idleSince = Date.now();
             while (!closed) {
               if (sess.error && !sess.outPath) {
                 closed = true;
@@ -331,16 +331,20 @@ function registerMediaProtocol() {
                 return;
               }
               const availEnd = sess.bytesWritten;
-              const targetFile = sess.outPath && fs.existsSync(sess.outPath) ? sess.outPath : sess.partPath;
+              const targetFile = (sess.outPath && fs.existsSync(sess.outPath))
+                ? sess.outPath
+                : (fs.existsSync(sess.partPath) ? sess.partPath : sess.outPath);
               const maxEnd = end >= 0 ? Math.min(availEnd - 1, end) : availEnd - 1;
-              if (maxEnd >= cursor && fs.existsSync(targetFile)) {
+              if (maxEnd >= cursor && targetFile && fs.existsSync(targetFile)) {
                 const toRead = Math.min(64 * 1024, maxEnd - cursor + 1);
-                const fd = fs.openSync(targetFile, 'r');
+                let fd = null;
                 try {
+                  fd = fs.openSync(targetFile, 'r');
                   const buf = Buffer.allocUnsafe(toRead);
                   const bytesRead = fs.readSync(fd, buf, 0, toRead, cursor);
                   if (bytesRead > 0) {
                     cursor += bytesRead;
+                    idleSince = Date.now();
                     controller.enqueue(buf.subarray(0, bytesRead));
                     if (end >= 0 && cursor > end) {
                       closed = true;
@@ -348,8 +352,10 @@ function registerMediaProtocol() {
                     }
                     return;
                   }
+                } catch (_) {
+                  // File may be mid-rename to sess.outPath; retry next tick
                 } finally {
-                  fs.closeSync(fd);
+                  if (fd !== null) try { fs.closeSync(fd); } catch (_) {}
                 }
               }
               if (sess.isFinished && cursor >= sess.bytesWritten) {
@@ -357,7 +363,7 @@ function registerMediaProtocol() {
                 controller.close();
                 return;
               }
-              if (Date.now() > deadline) {
+              if (Date.now() - idleSince > 45_000) {
                 closed = true;
                 controller.error(new Error('Cache stream read timeout'));
                 return;
@@ -1127,21 +1133,20 @@ function registerIpcHandlers() {
         }
         if (idx === 0) {
           try {
-            // Starts progressive download to cache (returns at 64 KB while continuing full download in background)
+            // Download next track completely in background so skip/auto-advance plays 0ms local file
             await streaming.resolveStreamForTrack(t, {
               resolveOnly: !!settings.ecoModeEnabled,
-              waitForComplete: false
+              waitForComplete: true
             }).catch(() => {});
           } finally {
             clearTimeout(firstGuardTimer);
             resolveFirstReady();
           }
         } else {
-          // Resolve URL metadata immediately in parallel, then cache audio bytes right after Track+1 clears 64 KB
           await streaming.resolveStreamForTrack(t, { resolveOnly: true }).catch(() => {});
           if (!settings.ecoModeEnabled) {
             await firstReadyPromise;
-            await streaming.resolveStreamForTrack(t, { waitForComplete: false }).catch(() => {});
+            await streaming.resolveStreamForTrack(t, { waitForComplete: true }).catch(() => {});
           }
         }
       })

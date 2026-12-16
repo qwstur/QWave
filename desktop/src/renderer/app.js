@@ -191,11 +191,12 @@ const audio = new DesktopAudioEngine({
   onError: (msg) => {
     const cur = getCurrentTrack();
     const src = state.lastResolvedSource;
+    const resumeAtMs = state.currentTimeMs > 2500 ? state.currentTimeMs : 0;
     if (cur && src === 'YTDLP' && !state.sameSourceRefreshUsed) {
       state.sameSourceRefreshUsed = true;
       state.lastResolvedSource = null;
       window.qwsturs.invalidateStream(cur.id).catch(() => {});
-      loadAndPlayCurrent(false, true);
+      loadAndPlayCurrent(false, true, false, resumeAtMs);
       return;
     }
     if (cur && src && (!state.failedSourcesForCurrent || (!state.failedSourcesForCurrent.has(src) && state.failedSourcesForCurrent.size < 2))) {
@@ -203,7 +204,7 @@ const audio = new DesktopAudioEngine({
       state.failedSourcesForCurrent.add(src);
       state.lastResolvedSource = null;
       window.qwsturs.invalidateStream(cur.id).catch(() => {});
-      loadAndPlayCurrent(false, true);
+      loadAndPlayCurrent(false, true, false, resumeAtMs);
       return;
     }
     state.sourceLabel = 'Ошибка';
@@ -630,7 +631,7 @@ async function playQueue(tracks, startIndex = 0, useCrossfade = true, keepWaveMo
   await loadAndPlayCurrent(useCrossfade);
 }
 
-async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCrossfade = false) {
+async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCrossfade = false, resumeAtMs = 0) {
   const track = getCurrentTrack();
   if (!track) return;
 
@@ -735,12 +736,12 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
     }
 
     armPlaybackWatchdog(attemptId);
-    await audio.playUrl(playUrl, track, { useCrossfade: isAutoCrossfade && useCrossfade });
+    await audio.playUrl(playUrl, track, { useCrossfade: isAutoCrossfade && useCrossfade, startTimeMs: resumeAtMs });
     if (attemptId !== state.playAttemptId) {
       audio.stopAll();
       return;
     }
-    state.currentTimeMs = 0;
+    state.currentTimeMs = resumeAtMs > 0 ? resumeAtMs : 0;
     state.lastActiveLrcIdx = -1;
     for (const id of ['fs-lyrics-scroll', 'drawer-body']) {
       const el = document.getElementById(id);
