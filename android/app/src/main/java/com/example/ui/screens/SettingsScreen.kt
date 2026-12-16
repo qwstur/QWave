@@ -83,6 +83,7 @@ import com.example.data.model.CornerStyle
 import com.example.data.model.CrossfadeDuration
 import com.example.data.model.FontChoice
 import com.example.data.model.MotionIntensity
+import com.example.data.model.PlayerCustomItem
 import com.example.data.model.PlayerStyle
 import com.example.data.model.ProxyMode
 import com.example.data.model.SurfaceStyle
@@ -123,6 +124,8 @@ fun SettingsScreen(
     onSelectTheme: (ThemePreset) -> Unit,
     onSelectSurfaceStyle: (SurfaceStyle) -> Unit,
     onSelectPlayerStyle: (PlayerStyle) -> Unit,
+    onTogglePlayerElementHidden: (String) -> Unit = {},
+    onResetHiddenPlayerElements: () -> Unit = {},
     onSelectAnimationStyle: (AnimationStyle) -> Unit,
     onSelectCustomAccent: (Long?) -> Unit,
     onToggleUseCoverColorEverywhere: (Boolean) -> Unit,
@@ -464,6 +467,70 @@ fun SettingsScreen(
                         onToggle = onToggleUseCoverColorEverywhere,
                         testTag = "settings_player_cover_glow_toggle"
                     )
+                }
+            }
+        }
+
+        // 1.5 Fullscreen Player Button Customization
+        item(key = "player_buttons_custom_section") {
+            SettingsSectionCard(title = "Кнопки полноэкранного плеера") {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Скрывайте или возвращайте любые кнопки плеера",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (settings.hiddenPlayerElements.isNotEmpty()) {
+                            TextButton(onClick = onResetHiddenPlayerElements) {
+                                Text("Показать все")
+                            }
+                        }
+                    }
+                    PlayerCustomItem.entries.chunked(3).forEach { rowItems ->
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            rowItems.forEach { item ->
+                                val visible = !settings.hiddenPlayerElements.contains(item.id)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(
+                                            if (visible) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                        )
+                                        .border(
+                                            width = if (visible) 1.4.dp else 1.dp,
+                                            color = if (visible) MaterialTheme.colorScheme.primary else HairlineWhite,
+                                            shape = RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { onTogglePlayerElementHidden(item.id) }
+                                        .padding(horizontal = 6.dp, vertical = 10.dp)
+                                        .testTag("settings_player_btn_${item.id}")
+                                ) {
+                                    Text(
+                                        text = item.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (visible) TextPrimary else TextMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            repeat(3 - rowItems.size) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
                 }
             }
         }

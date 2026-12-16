@@ -49,10 +49,18 @@ class DiscordRpcClient {
     this.ready = false;
     this.connecting = false;
     this.enabled = true;
+    this.showTelegramButton = true;
     this.clientId = DEFAULT_CLIENT_ID;
     this.pendingState = null;
     this.recvBuf = Buffer.alloc(0);
     this.reconnectTimer = null;
+  }
+
+  setShowTelegramButton(show) {
+    this.showTelegramButton = show !== false;
+    if (this.enabled && this.ready && this.pendingState) {
+      this.updatePlayback(this.pendingState);
+    }
   }
 
   setEnabled(enabled) {
@@ -187,9 +195,11 @@ class DiscordRpcClient {
       assets: {
         large_image: (state.coverUrl && /^https?:\/\//i.test(state.coverUrl)) ? state.coverUrl : 'qwsturs_logo'
       },
-      buttons: [
-        { label: 'ТГК · @qwstur', url: 'https://t.me/qwstur' }
-      ],
+      ...(this.showTelegramButton !== false ? {
+        buttons: [
+          { label: 'ТГК · @qwstur', url: 'https://t.me/qwstur' }
+        ]
+      } : {}),
       instance: false
     };
 

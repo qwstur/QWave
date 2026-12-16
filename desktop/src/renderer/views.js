@@ -16,6 +16,8 @@ import {
   QUICK_SEARCH_CHIPS,
   AUTO_DL_MODES,
   CROSSFADE_OPTIONS,
+  WINDOW_SIZE_PRESETS,
+  PLAYER_CUSTOM_ITEMS,
   formatTime,
   formatBytes,
   esc,
@@ -770,18 +772,46 @@ export function renderImportView(state) {
 export function renderSettingsView(state) {
   const s = state.settings;
   const curScale = Number(s.uiScale || 1.0);
+  const hiddenSet = new Set(Array.isArray(s.hiddenPlayerElements) ? s.hiddenPlayerElements : []);
+  const winW = Number(state.windowSize?.width || s.windowBounds?.width || 1280);
+  const winH = Number(state.windowSize?.height || s.windowBounds?.height || 820);
   return `
     <div class="page-header">
       <div>
         <h1 class="page-title">Настройки</h1>
-        <p class="page-subtitle">Масштаб, оформление, анимации, звук и система</p>
+        <p class="page-subtitle">Масштаб, размер окна, кастомизация плеера, звук и система</p>
       </div>
     </div>
 
     <div class="settings-grid">
       <div class="glass-card">
-        <div class="setting-label">Масштаб и плотность</div>
+        <div class="setting-label">Масштаб и размер окна</div>
         <div class="setting-row" style="margin-top:8px;">
+          <div>
+            <div class="setting-label">Размер окна (расширение)</div>
+            <div class="setting-desc">Можно тянуть за любой край окна или задать точный размер</div>
+          </div>
+          <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px;">
+            <div class="chip-row">
+              ${WINDOW_SIZE_PRESETS.map(p => `
+                <button
+                  type="button"
+                  class="chip ${Math.abs(winW - p.width) <= 24 && Math.abs(winH - p.height) <= 24 ? 'active' : ''}"
+                  data-ui="set-window-preset"
+                  data-w="${p.width}"
+                  data-h="${p.height}"
+                >${esc(p.label)}</button>
+              `).join('')}
+            </div>
+            <div class="header-actions" style="align-items:center;">
+              <input id="win-width-input" type="number" min="460" max="3840" class="text-input win-dim-input" value="${winW}" aria-label="Ширина окна" />
+              <span style="opacity:0.6;">×</span>
+              <input id="win-height-input" type="number" min="500" max="2160" class="text-input win-dim-input" value="${winH}" aria-label="Высота окна" />
+              <button type="button" class="btn btn-sm" data-ui="apply-window-size">Применить</button>
+            </div>
+          </div>
+        </div>
+        <div class="setting-row">
           <div>
             <div class="setting-label">Масштаб интерфейса</div>
             <div class="setting-desc">Размер всех элементов и шрифтов (Ctrl + / - / 0)</div>
@@ -851,6 +881,33 @@ export function renderSettingsView(state) {
               >${esc(opt.label)}</button>
             `).join('')}
           </div>
+        </div>
+      </div>
+
+      <div class="glass-card">
+        <div class="setting-row" style="border-top:none;padding-top:0;">
+          <div>
+            <div class="setting-label">Кнопки полноэкранного плеера</div>
+            <div class="setting-desc">Отключайте лишние элементы или настройте их прямо в плеере через кнопку «Кастомизация»</div>
+          </div>
+          <div class="header-actions">
+            ${hiddenSet.size ? `<button type="button" class="btn btn-sm" data-ui="reset-player-custom">Показать все</button>` : ''}
+            <button type="button" class="btn btn-primary btn-sm" data-ui="open-fs-customizer">Открыть редактор</button>
+          </div>
+        </div>
+        <div class="chip-row" style="margin-top:8px;">
+          ${PLAYER_CUSTOM_ITEMS.map(item => {
+            const visible = !hiddenSet.has(item.id);
+            return `
+              <button
+                type="button"
+                class="chip ${visible ? 'active' : ''}"
+                data-ui="toggle-player-item"
+                data-item-id="${esc(item.id)}"
+                aria-pressed="${visible ? 'true' : 'false'}"
+              >${esc(item.label)}</button>
+            `;
+          }).join('')}
         </div>
       </div>
 
@@ -1044,6 +1101,16 @@ export function renderSettingsView(state) {
           </div>
           <label class="switch">
             <input id="setting-discord-rpc" type="checkbox" data-setting="discordRpcEnabled" ${s.discordRpcEnabled !== false ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <label for="setting-discord-tg-btn" class="setting-label">Показывать Telegram автора в Discord</label>
+            <div class="setting-desc">Добавляет кнопку «ТГК · @qwstur» в ваш статус прослушивания Discord</div>
+          </div>
+          <label class="switch">
+            <input id="setting-discord-tg-btn" type="checkbox" data-setting="discordRpcShowTelegram" ${s.discordRpcShowTelegram !== false ? 'checked' : ''} />
             <span class="switch-track"></span>
           </label>
         </div>

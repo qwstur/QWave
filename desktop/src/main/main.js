@@ -14,7 +14,8 @@ const {
   Notification,
   dialog,
   shell,
-  net
+  net,
+  screen
 } = require('electron');
 const fs = require('fs');
 const path = require('path');
@@ -482,13 +483,32 @@ function registerMediaProtocol() {
 // -----------------------------------------------------------------------------
 // Main Window, Linux Tray, Global Shortcuts & XDG Autostart
 // -----------------------------------------------------------------------------
+function getClampedWindowBounds(saved) {
+  const workArea = screen.getPrimaryDisplay()?.workArea || { x: 0, y: 0, width: 1600, height: 1000 };
+  const minW = 460;
+  const minH = 500;
+  const maxW = Math.max(minW, workArea.width);
+  const maxH = Math.max(minH, workArea.height);
+  const w = Math.max(minW, Math.min(maxW, Math.round(Number(saved?.width) || 1280)));
+  const h = Math.max(minH, Math.min(maxH, Math.round(Number(saved?.height) || 820)));
+  const out = { width: w, height: h };
+  if (Number.isFinite(Number(saved?.x)) && Number.isFinite(Number(saved?.y))) {
+    const x = Math.max(workArea.x, Math.min(workArea.x + workArea.width - 120, Math.round(Number(saved.x))));
+    const y = Math.max(workArea.y, Math.min(workArea.y + workArea.height - 80, Math.round(Number(saved.y))));
+    out.x = x;
+    out.y = y;
+  }
+  return out;
+}
+
 function createMainWindow() {
   const startMinimized = process.argv.includes('--minimized');
+  const savedBounds = store.getSettings().windowBounds;
+  const initialBounds = getClampedWindowBounds(savedBounds);
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 820,
-    minWidth: 960,
-    minHeight: 640,
+    ...initialBounds,
+    minWidth: 460,
+    minHeight: 500,
     frame: false,
     backgroundColor: '#0A0D13',
     icon: getAssetPath('icon.png'),
@@ -508,6 +528,18 @@ function createMainWindow() {
       mainWindow.show();
     }
   });
+
+  let saveBoundsTimer = null;
+  const scheduleBoundsSave = () => {
+    if (saveBoundsTimer) clearTimeout(saveBoundsTimer);
+    saveBoundsTimer = setTimeout(() => {
+      saveBoundsTimer = null;
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMaximized() || mainWindow.isMinimized()) return;
+      store.updateSettings({ windowBounds: mainWindow.getBounds() });
+    }, 320);
+  };
+  mainWindow.on('resize', scheduleBoundsSave);
+  mainWindow.on('move', scheduleBoundsSave);
 
   mainWindow.on('close', (event) => {
     const settings = store.getSettings();
@@ -872,6 +904,20 @@ function registerIpcHandlers() {
     else mainWindow.maximize();
   });
   ipcMain.handle('window:close', () => mainWindow && mainWindow.close());
+  ipcMain.handle('window:getSize', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return { width: 1280, height: 820, maximized: false };
+    const [width, height] = mainWindow.getSize();
+    return { width, height, maximized: mainWindow.isMaximized() };
+  });
+  ipcMain.handle('window:setSize', (_e, { width, height } = {}) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    const clamped = getClampedWindowBounds({ width, height });
+    mainWindow.setSize(clamped.width, clamped.height);
+    const bounds = mainWindow.getBounds();
+    store.updateSettings({ windowBounds: bounds });
+    return { width: bounds.width, height: bounds.height, maximized: false };
+  });
 
   ipcMain.handle('app:bootstrap', () => ({
     session: store.getSession(),
@@ -891,6 +937,9 @@ function registerIpcHandlers() {
     }
     if (patch && patch.discordRpcEnabled !== undefined) {
       discordRpc.setEnabled(updated.discordRpcEnabled !== false);
+    }
+    if (patch && patch.discordRpcShowTelegram !== undefined) {
+      discordRpc.setShowTelegramButton(updated.discordRpcShowTelegram !== false);
     }
     rebuildTrayMenu();
     return updated;
@@ -1455,6 +1504,7 @@ function registerIpcHandlers() {
 app.whenReady().then(async () => {
   const initialSettings = store.getSettings();
   discordRpc.setEnabled(initialSettings.discordRpcEnabled !== false);
+  discordRpc.setShowTelegramButton(initialSettings.discordRpcShowTelegram !== false);
   discordRpc.connect();
   networkStatus = await applyProxySettings(initialSettings);
   registerMediaProtocol();

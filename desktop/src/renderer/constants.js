@@ -117,6 +117,32 @@ export const AUTO_DL_MODES = [
 
 export const CROSSFADE_OPTIONS = [0, 2, 4, 6, 8];
 
+export const WINDOW_SIZE_PRESETS = [
+  { id: 'compact', label: 'Компакт 760×580', width: 760, height: 580 },
+  { id: 'medium',  label: 'Среднее 1040×700', width: 1040, height: 700 },
+  { id: 'default', label: 'Стандарт 1280×820', width: 1280, height: 820 },
+  { id: 'wide',    label: 'Широкое 1520×920', width: 1520, height: 920 }
+];
+
+export const PLAYER_CUSTOM_ITEMS = [
+  { id: 'style-wave',      label: 'Волна',        category: 'Стили' },
+  { id: 'style-vinyl',     label: 'Винил',        category: 'Стили' },
+  { id: 'style-glass',     label: 'Стекло',       category: 'Стили' },
+  { id: 'style-classic',   label: 'Классика',     category: 'Стили' },
+  { id: 'source-badge',    label: 'Источник',     category: 'Верхняя панель' },
+  { id: 'like',            label: 'Лайк',         category: 'Плеер' },
+  { id: 'shuffle',         label: 'Перемешать',   category: 'Плеер' },
+  { id: 'repeat',          label: 'Повтор',       category: 'Плеер' },
+  { id: 'speed',           label: 'Скорость',     category: 'Панель инструментов' },
+  { id: 'queue',           label: 'Очередь',      category: 'Панель инструментов' },
+  { id: 'equalizer',       label: 'Эквалайзер',   category: 'Панель инструментов' },
+  { id: 'volume',          label: 'Громкость',    category: 'Панель инструментов' },
+  { id: 'lyrics-toggle',   label: 'Кнопка Текст', category: 'Панель инструментов' },
+  { id: 'karaoke',         label: 'Караоке',      category: 'Текст песни' },
+  { id: 'lyrics-refresh',  label: 'Перезагрузка', category: 'Текст песни' },
+  { id: 'lyrics-panel',    label: 'Весь текст',   category: 'Текст песни' }
+];
+
 export function formatTime(ms) {
   const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
   const min = Math.floor(totalSec / 60);

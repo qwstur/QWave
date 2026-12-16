@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.AnimationStyle
 import com.example.data.model.AppSettings
@@ -92,6 +93,7 @@ class SettingsStore(private val context: Context) {
             airfryerModeEnabled = prefs[KEY_AIRFRYER_MODE] ?: false,
             blockMadkidEnabled = prefs[KEY_BLOCK_MADKID] ?: false,
             blockPhonkEnabled = prefs[KEY_BLOCK_PHONK] ?: false,
+            hiddenPlayerElements = prefs[KEY_HIDDEN_PLAYER_ELEMENTS] ?: emptySet(),
             equalizer = EqualizerSettings(
                 enabled = prefs[KEY_EQ_ENABLED] ?: false,
                 preset = preset,
@@ -214,6 +216,18 @@ class SettingsStore(private val context: Context) {
         context.settingsDataStore.edit { it[KEY_BLOCK_PHONK] = enabled }
     }
 
+    suspend fun setHiddenPlayerElements(hidden: Set<String>) {
+        context.settingsDataStore.edit { it[KEY_HIDDEN_PLAYER_ELEMENTS] = hidden }
+    }
+
+    suspend fun togglePlayerElementHidden(id: String) {
+        context.settingsDataStore.edit { prefs ->
+            val current = prefs[KEY_HIDDEN_PLAYER_ELEMENTS]?.toMutableSet() ?: mutableSetOf()
+            if (!current.add(id)) current.remove(id)
+            prefs[KEY_HIDDEN_PLAYER_ELEMENTS] = current
+        }
+    }
+
     suspend fun getWaveFeedbackCooldowns(): Map<String, Long> {
         val raw = context.settingsDataStore.data.map { it[KEY_WAVE_FEEDBACK_JSON] }.first() ?: return emptyMap()
         return runCatching {
@@ -326,6 +340,7 @@ class SettingsStore(private val context: Context) {
         private val KEY_AIRFRYER_MODE = booleanPreferencesKey("airfryer_mode_enabled")
         private val KEY_BLOCK_MADKID = booleanPreferencesKey("block_madkid_enabled")
         private val KEY_BLOCK_PHONK = booleanPreferencesKey("block_phonk_enabled")
+        private val KEY_HIDDEN_PLAYER_ELEMENTS = stringSetPreferencesKey("hidden_player_elements")
         private val KEY_WAVE_FEEDBACK_JSON = stringPreferencesKey("wave_feedback_json")
         private val KEY_EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         private val KEY_EQ_PRESET = stringPreferencesKey("eq_preset")

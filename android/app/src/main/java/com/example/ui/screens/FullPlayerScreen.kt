@@ -33,6 +33,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +50,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -66,6 +68,7 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Favorite
@@ -118,8 +121,10 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -133,6 +138,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -157,6 +163,7 @@ import com.example.R
 import com.example.data.model.DownloadTaskState
 import com.example.data.model.LrcLine
 import com.example.data.model.LyricsData
+import com.example.data.model.PlayerCustomItem
 import com.example.data.model.PlayerStyle
 import com.example.data.model.RepeatModeState
 import com.example.data.model.ThemePreset
@@ -194,6 +201,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -204,6 +212,8 @@ fun FullPlayerScreen(
     playerStyle: PlayerStyle,
     videoCanvasMode: VideoCanvasMode,
     isEqualizerEnabled: Boolean,
+    hiddenPlayerElements: Set<String> = emptySet(),
+    onUpdateHiddenPlayerElements: (Set<String>) -> Unit = {},
     downloadState: DownloadTaskState?,
     onCollapse: () -> Unit,
     onOpenEqualizer: () -> Unit,
@@ -226,12 +236,19 @@ fun FullPlayerScreen(
     var showLyrics by rememberSaveable { mutableStateOf(false) }
     var isKaraokeMode by rememberSaveable { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
+    var isCustomizing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(hiddenPlayerElements) {
+        if (hiddenPlayerElements.contains("lyrics-toggle")) {
+            showLyrics = false
+        }
+    }
 
     BackHandler {
-        if (showLyrics) {
-            showLyrics = false
-        } else {
-            onCollapse()
+        when {
+            isCustomizing -> isCustomizing = false
+            showLyrics -> showLyrics = false
+            else -> onCollapse()
         }
     }
 
@@ -271,6 +288,7 @@ fun FullPlayerScreen(
                 showVideoCanvas = showVideoCanvas,
                 showAutoClipHint = showAutoClip && !showLyrics,
                 isEqualizerEnabled = isEqualizerEnabled,
+                hiddenPlayerElements = hiddenPlayerElements,
                 downloadState = downloadState,
                 onSetShowLyrics = { showLyrics = it },
                 onToggleKaraoke = { isKaraokeMode = it },
@@ -314,6 +332,7 @@ fun FullPlayerScreen(
                             showVideoCanvas = showVideoCanvas,
                             showAutoClipHint = showAutoClip && !showLyrics,
                             isEqualizerEnabled = isEqualizerEnabled,
+                            hiddenPlayerElements = hiddenPlayerElements,
                             downloadState = downloadState,
                             onToggleLyrics = { showLyrics = !showLyrics },
                             onSetShowLyrics = { showLyrics = it },
@@ -351,6 +370,7 @@ fun FullPlayerScreen(
                             showVideoCanvas = showVideoCanvas,
                             showAutoClipHint = showAutoClip && !showLyrics,
                             isEqualizerEnabled = isEqualizerEnabled,
+                            hiddenPlayerElements = hiddenPlayerElements,
                             downloadState = downloadState,
                             onSetShowLyrics = { showLyrics = it },
                             onToggleKaraoke = { isKaraokeMode = it },
@@ -373,6 +393,50 @@ fun FullPlayerScreen(
                     }
                 }
             }
+        }
+
+        // Bottom-left corner Customization button
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .navigationBarsPadding()
+                .padding(start = 10.dp, bottom = 4.dp)
+                .clip(RoundedCornerShape(100.dp))
+                .background(Color(0xFF151822).copy(alpha = 0.72f))
+                .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(100.dp))
+                .clickable { isCustomizing = !isCustomizing }
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .testTag("full_player_customize_btn")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Edit,
+                    contentDescription = "Кастомизация",
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = "Кастомизация",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.85f)
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = isCustomizing,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140))
+        ) {
+            PlayerCustomizationOverlay(
+                hiddenElements = hiddenPlayerElements,
+                onUpdate = onUpdateHiddenPlayerElements,
+                onDismiss = { isCustomizing = false }
+            )
         }
     }
 
@@ -402,6 +466,7 @@ private fun ImmersiveWaveformPlayerLayout(
     isKaraokeMode: Boolean,
     showAutoClipHint: Boolean,
     isEqualizerEnabled: Boolean,
+    hiddenPlayerElements: Set<String> = emptySet(),
     downloadState: DownloadTaskState?,
     onToggleLyrics: () -> Unit,
     onSetShowLyrics: (Boolean) -> Unit,
@@ -607,42 +672,44 @@ private fun ImmersiveWaveformPlayerLayout(
                 Spacer(modifier = Modifier.weight(1f))
 
                 // Discreet circular frosted download button (matches collapse button geometry)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xFF1C1E22).copy(alpha = 0.62f))
-                        .border(0.8.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-                        .clickable(enabled = !track.isDownloaded && downloadState?.isDownloading != true) {
-                            onDownloadTrack(track)
-                        }
-                        .testTag("full_player_download")
-                ) {
-                    when {
-                        downloadState?.isDownloading == true -> {
-                            CircularProgressIndicator(
-                                progress = { downloadState.progress },
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White
-                            )
-                        }
-                        track.isDownloaded -> {
-                            Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = "В офлайн-кэше",
-                                tint = SuccessGreen,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        else -> {
-                            Icon(
-                                imageVector = Icons.Rounded.Download,
-                                contentDescription = stringResource(R.string.cd_download),
-                                tint = Color.White.copy(alpha = 0.85f),
-                                modifier = Modifier.size(20.dp)
-                            )
+                if (!hiddenPlayerElements.contains("download")) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF1C1E22).copy(alpha = 0.62f))
+                            .border(0.8.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                            .clickable(enabled = !track.isDownloaded && downloadState?.isDownloading != true) {
+                                onDownloadTrack(track)
+                            }
+                            .testTag("full_player_download")
+                    ) {
+                        when {
+                            downloadState?.isDownloading == true -> {
+                                CircularProgressIndicator(
+                                    progress = { downloadState.progress },
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                            }
+                            track.isDownloaded -> {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "В офлайн-кэше",
+                                    tint = SuccessGreen,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            else -> {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = stringResource(R.string.cd_download),
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -738,6 +805,7 @@ private fun ImmersiveWaveformPlayerLayout(
                             error = playback.lyricsError,
                             positionMsFlow = positionMsFlow,
                             isKaraokeMode = isKaraokeMode,
+                            showKaraokeToggle = !hiddenPlayerElements.contains("karaoke"),
                             onToggleKaraoke = onToggleKaraoke,
                             onSeekTo = { targetMs ->
                                 onSeekTo(targetMs)
@@ -815,24 +883,26 @@ private fun ImmersiveWaveformPlayerLayout(
                                 .padding(vertical = 2.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    // Rounded-square dark frosted glass Heart button (matching user screenshot)
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(54.dp)
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(Color(0xFF1A1C20).copy(alpha = 0.88f))
-                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
-                            .clickable(onClick = onToggleLike)
-                            .testTag("full_player_like")
-                    ) {
-                        Icon(
-                            imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
-                            contentDescription = stringResource(R.string.cd_like),
-                            tint = if (track.isLiked) LikedCoral else Color.White,
-                            modifier = Modifier.size(25.dp)
-                        )
+                    if (!hiddenPlayerElements.contains("like")) {
+                        Spacer(modifier = Modifier.width(12.dp))
+                        // Rounded-square dark frosted glass Heart button (matching user screenshot)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color(0xFF1A1C20).copy(alpha = 0.88f))
+                                .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                                .clickable(onClick = onToggleLike)
+                                .testTag("full_player_like")
+                        ) {
+                            Icon(
+                                imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
+                                contentDescription = stringResource(R.string.cd_like),
+                                tint = if (track.isLiked) LikedCoral else Color.White,
+                                modifier = Modifier.size(25.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -853,24 +923,26 @@ private fun ImmersiveWaveformPlayerLayout(
 
             // 5. Bold centered Transport Row (Shuffle · FastRewind · Bold Play/Pause · FastForward · Repeat)
             Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp)
             ) {
-                IconButton(
-                    onClick = onToggleShuffle,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("full_player_shuffle")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shuffle,
-                        contentDescription = stringResource(R.string.cd_shuffle),
-                        tint = if (playback.isShuffleEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.82f),
-                        modifier = Modifier.size(24.dp)
-                    )
+                if (!hiddenPlayerElements.contains("shuffle")) {
+                    IconButton(
+                        onClick = onToggleShuffle,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("full_player_shuffle")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = stringResource(R.string.cd_shuffle),
+                            tint = if (playback.isShuffleEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.82f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
 
                 IconButton(
@@ -937,23 +1009,25 @@ private fun ImmersiveWaveformPlayerLayout(
                     )
                 }
 
-                IconButton(
-                    onClick = onCycleRepeat,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("full_player_repeat")
-                ) {
-                    val repeatIcon = if (playback.repeatMode == RepeatModeState.ONE) {
-                        Icons.Rounded.RepeatOne
-                    } else {
-                        Icons.Rounded.Repeat
+                if (!hiddenPlayerElements.contains("repeat")) {
+                    IconButton(
+                        onClick = onCycleRepeat,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("full_player_repeat")
+                    ) {
+                        val repeatIcon = if (playback.repeatMode == RepeatModeState.ONE) {
+                            Icons.Rounded.RepeatOne
+                        } else {
+                            Icons.Rounded.Repeat
+                        }
+                        Icon(
+                            imageVector = repeatIcon,
+                            contentDescription = stringResource(R.string.cd_repeat),
+                            tint = if (playback.repeatMode != RepeatModeState.OFF) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.82f),
+                            modifier = Modifier.size(24.dp)
+                        )
                     }
-                    Icon(
-                        imageVector = repeatIcon,
-                        contentDescription = stringResource(R.string.cd_repeat),
-                        tint = if (playback.repeatMode != RepeatModeState.OFF) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.82f),
-                        modifier = Modifier.size(24.dp)
-                    )
                 }
             }
 
@@ -965,68 +1039,76 @@ private fun ImmersiveWaveformPlayerLayout(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 14.dp)
+                    .padding(bottom = 44.dp)
             ) {
-                val speedText = formatSpeedLabel(playback.playbackSpeed)
-                val isSpeedCustom = abs(playback.playbackSpeed - 1.0f) > 0.05f
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .clickable(onClick = onCyclePlaybackSpeed)
-                        .testTag("full_player_speed")
-                ) {
-                    Text(
-                        text = speedText,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 16.sp
-                        ),
-                        color = if (isSpeedCustom) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f)
-                    )
+                if (!hiddenPlayerElements.contains("speed")) {
+                    val speedText = formatSpeedLabel(playback.playbackSpeed)
+                    val isSpeedCustom = abs(playback.playbackSpeed - 1.0f) > 0.05f
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable(onClick = onCyclePlaybackSpeed)
+                            .testTag("full_player_speed")
+                    ) {
+                        Text(
+                            text = speedText,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 16.sp
+                            ),
+                            color = if (isSpeedCustom) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f)
+                        )
+                    }
                 }
 
-                IconButton(
-                    onClick = onOpenQueue,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("full_player_queue_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QueueMusic,
-                        contentDescription = stringResource(R.string.cd_queue),
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(24.dp)
-                    )
+                if (!hiddenPlayerElements.contains("queue")) {
+                    IconButton(
+                        onClick = onOpenQueue,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("full_player_queue_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QueueMusic,
+                            contentDescription = stringResource(R.string.cd_queue),
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
 
-                IconButton(
-                    onClick = onOpenEqualizer,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("full_player_equalizer")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = "Эквалайзер",
-                        tint = if (isEqualizerEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(24.dp)
-                    )
+                if (!hiddenPlayerElements.contains("equalizer")) {
+                    IconButton(
+                        onClick = onOpenEqualizer,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("full_player_equalizer")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = "Эквалайзер",
+                            tint = if (isEqualizerEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
 
-                IconButton(
-                    onClick = onToggleLyrics,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("player_tab_lyrics")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.FormatQuote,
-                        contentDescription = stringResource(R.string.lyrics_tab),
-                        tint = if (showLyrics) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(26.dp)
-                    )
+                if (!hiddenPlayerElements.contains("lyrics-toggle")) {
+                    IconButton(
+                        onClick = onToggleLyrics,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("player_tab_lyrics")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FormatQuote,
+                            contentDescription = stringResource(R.string.lyrics_tab),
+                            tint = if (showLyrics) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
                 }
             }
         }
@@ -1049,6 +1131,7 @@ private fun ClassicOrGlassPlayerLayout(
     isKaraokeMode: Boolean,
     showAutoClipHint: Boolean,
     isEqualizerEnabled: Boolean,
+    hiddenPlayerElements: Set<String> = emptySet(),
     downloadState: DownloadTaskState?,
     onSetShowLyrics: (Boolean) -> Unit,
     onToggleKaraoke: (Boolean) -> Unit,
@@ -1168,71 +1251,81 @@ private fun ClassicOrGlassPlayerLayout(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                Row(
-                    modifier = Modifier
-                        .qwstursGlassSurface(RoundedCornerShape(100.dp), elevated = true)
-                        .padding(3.dp)
-                ) {
-                    SegmentTabButton(
-                        label = "Плеер",
-                        selected = !showLyrics,
-                        onClick = { onSetShowLyrics(false) },
-                        testTag = "player_tab_cover"
-                    )
-                    SegmentTabButton(
-                        label = stringResource(R.string.lyrics_tab),
-                        selected = showLyrics,
-                        onClick = { onSetShowLyrics(true) },
-                        testTag = "player_tab_lyrics"
-                    )
+                if (!hiddenPlayerElements.contains("lyrics-toggle")) {
+                    Row(
+                        modifier = Modifier
+                            .qwstursGlassSurface(RoundedCornerShape(100.dp), elevated = true)
+                            .padding(3.dp)
+                    ) {
+                        SegmentTabButton(
+                            label = "Плеер",
+                            selected = !showLyrics,
+                            onClick = { onSetShowLyrics(false) },
+                            testTag = "player_tab_cover"
+                        )
+                        SegmentTabButton(
+                            label = stringResource(R.string.lyrics_tab),
+                            selected = showLyrics,
+                            onClick = { onSetShowLyrics(true) },
+                            testTag = "player_tab_lyrics"
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                IconButton(
-                    onClick = onOpenQueue,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("full_player_queue_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.QueueMusic,
-                        contentDescription = stringResource(R.string.cd_queue),
-                        tint = TextPrimary,
-                        modifier = Modifier.size(24.dp)
-                    )
+                if (!hiddenPlayerElements.contains("queue")) {
+                    IconButton(
+                        onClick = onOpenQueue,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("full_player_queue_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QueueMusic,
+                            contentDescription = stringResource(R.string.cd_queue),
+                            tint = TextPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                 }
             }
 
             // Stream source subtle pill + speed pill
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (playback.isResolvingStream) {
-                        "Подбираем лучший аудиопоток…"
-                    } else {
-                        playback.streamSource.label + if (showVideoCanvas) " · Video Canvas" else ""
-                    },
-                    style = MonoTimeStyle,
-                    color = TextSecondary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.White.copy(alpha = 0.07f))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                )
-                Text(
-                    text = formatSpeedLabel(playback.playbackSpeed),
-                    style = MonoTimeStyle,
-                    color = if (abs(playback.playbackSpeed - 1f) > 0.05f) MaterialTheme.colorScheme.primary else TextSecondary,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.White.copy(alpha = 0.07f))
-                        .clickable(onClick = onCyclePlaybackSpeed)
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                        .testTag("full_player_speed")
-                )
+            if (!hiddenPlayerElements.contains("source-badge") || !hiddenPlayerElements.contains("speed")) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!hiddenPlayerElements.contains("source-badge")) {
+                        Text(
+                            text = if (playback.isResolvingStream) {
+                                "Подбираем лучший аудиопоток…"
+                            } else {
+                                playback.streamSource.label + if (showVideoCanvas) " · Video Canvas" else ""
+                            },
+                            style = MonoTimeStyle,
+                            color = TextSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(alpha = 0.07f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (!hiddenPlayerElements.contains("speed")) {
+                        Text(
+                            text = formatSpeedLabel(playback.playbackSpeed),
+                            style = MonoTimeStyle,
+                            color = if (abs(playback.playbackSpeed - 1f) > 0.05f) MaterialTheme.colorScheme.primary else TextSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(alpha = 0.07f))
+                                .clickable(onClick = onCyclePlaybackSpeed)
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                                .testTag("full_player_speed")
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -1449,59 +1542,65 @@ private fun ClassicOrGlassPlayerLayout(
                                     .clickable { onOpenArtist(track.artist) }
                             )
                         }
-                        IconButton(
-                            onClick = onOpenEqualizer,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .testTag("full_player_equalizer")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Tune,
-                                contentDescription = "Эквалайзер",
-                                tint = if (isEqualizerEnabled) MaterialTheme.colorScheme.primary else TextSecondary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { onDownloadTrack(track) },
-                            enabled = !track.isDownloaded && downloadState?.isDownloading != true,
-                            modifier = Modifier
-                                .size(44.dp)
-                                .testTag("full_player_download")
-                        ) {
-                            when {
-                                downloadState?.isDownloading == true -> CircularProgressIndicator(
-                                    progress = { downloadState.progress },
-                                    modifier = Modifier.size(22.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                track.isDownloaded -> Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = "В офлайн-кэше",
-                                    tint = SuccessGreen,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                else -> Icon(
-                                    imageVector = Icons.Rounded.Download,
-                                    contentDescription = stringResource(R.string.cd_download),
-                                    tint = TextSecondary,
+                        if (!hiddenPlayerElements.contains("equalizer")) {
+                            IconButton(
+                                onClick = onOpenEqualizer,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .testTag("full_player_equalizer")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = "Эквалайзер",
+                                    tint = if (isEqualizerEnabled) MaterialTheme.colorScheme.primary else TextSecondary,
                                     modifier = Modifier.size(22.dp)
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = onToggleLike,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .testTag("full_player_like")
-                        ) {
-                            Icon(
-                                imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
-                                contentDescription = stringResource(R.string.cd_like),
-                                tint = if (track.isLiked) LikedCoral else TextPrimary,
-                                modifier = Modifier.size(26.dp)
-                            )
+                        if (!hiddenPlayerElements.contains("download")) {
+                            IconButton(
+                                onClick = { onDownloadTrack(track) },
+                                enabled = !track.isDownloaded && downloadState?.isDownloading != true,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .testTag("full_player_download")
+                            ) {
+                                when {
+                                    downloadState?.isDownloading == true -> CircularProgressIndicator(
+                                        progress = { downloadState.progress },
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    track.isDownloaded -> Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = "В офлайн-кэше",
+                                        tint = SuccessGreen,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    else -> Icon(
+                                        imageVector = Icons.Rounded.Download,
+                                        contentDescription = stringResource(R.string.cd_download),
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (!hiddenPlayerElements.contains("like")) {
+                            IconButton(
+                                onClick = onToggleLike,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("full_player_like")
+                            ) {
+                                Icon(
+                                    imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
+                                    contentDescription = stringResource(R.string.cd_like),
+                                    tint = if (track.isLiked) LikedCoral else TextPrimary,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1529,24 +1628,26 @@ private fun ClassicOrGlassPlayerLayout(
                 Spacer(modifier = Modifier.height(14.dp))
 
                 Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = if (isLiquidGlassStyle) 4.dp else 16.dp)
+                        .padding(bottom = if (isLiquidGlassStyle) 34.dp else 44.dp)
                 ) {
-                    IconButton(
-                        onClick = onToggleShuffle,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("full_player_shuffle")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shuffle,
-                            contentDescription = stringResource(R.string.cd_shuffle),
-                            tint = if (playback.isShuffleEnabled) MaterialTheme.colorScheme.primary else TextSecondary,
-                            modifier = Modifier.size(22.dp)
-                        )
+                    if (!hiddenPlayerElements.contains("shuffle")) {
+                        IconButton(
+                            onClick = onToggleShuffle,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("full_player_shuffle")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shuffle,
+                                contentDescription = stringResource(R.string.cd_shuffle),
+                                tint = if (playback.isShuffleEnabled) MaterialTheme.colorScheme.primary else TextSecondary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onSkipPrevious,
@@ -1582,23 +1683,25 @@ private fun ClassicOrGlassPlayerLayout(
                             modifier = Modifier.size(34.dp)
                         )
                     }
-                    IconButton(
-                        onClick = onCycleRepeat,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("full_player_repeat")
-                    ) {
-                        val repeatIcon = if (playback.repeatMode == RepeatModeState.ONE) {
-                            Icons.Rounded.RepeatOne
-                        } else {
-                            Icons.Rounded.Repeat
+                    if (!hiddenPlayerElements.contains("repeat")) {
+                        IconButton(
+                            onClick = onCycleRepeat,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("full_player_repeat")
+                        ) {
+                            val repeatIcon = if (playback.repeatMode == RepeatModeState.ONE) {
+                                Icons.Rounded.RepeatOne
+                            } else {
+                                Icons.Rounded.Repeat
+                            }
+                            Icon(
+                                imageVector = repeatIcon,
+                                contentDescription = stringResource(R.string.cd_repeat),
+                                tint = if (playback.repeatMode != RepeatModeState.OFF) MaterialTheme.colorScheme.primary else TextSecondary,
+                                modifier = Modifier.size(22.dp)
+                            )
                         }
-                        Icon(
-                            imageVector = repeatIcon,
-                            contentDescription = stringResource(R.string.cd_repeat),
-                            tint = if (playback.repeatMode != RepeatModeState.OFF) MaterialTheme.colorScheme.primary else TextSecondary,
-                            modifier = Modifier.size(22.dp)
-                        )
                     }
                 }
             }
@@ -1868,6 +1971,7 @@ private fun SyncedLyricsView(
     error: String?,
     positionMsFlow: StateFlow<Long>,
     isKaraokeMode: Boolean = false,
+    showKaraokeToggle: Boolean = true,
     onToggleKaraoke: (Boolean) -> Unit = {},
     onSeekTo: (Long) -> Unit,
     onRefresh: () -> Unit
@@ -2046,10 +2150,12 @@ private fun SyncedLyricsView(
                         color = TextSecondary.copy(alpha = 0.78f),
                         modifier = Modifier.weight(1f)
                     )
-                    KaraokeToggleChip(
-                        isEnabled = isKaraokeMode,
-                        onToggle = { onToggleKaraoke(!isKaraokeMode) }
-                    )
+                    if (showKaraokeToggle) {
+                        KaraokeToggleChip(
+                            isEnabled = isKaraokeMode,
+                            onToggle = { onToggleKaraoke(!isKaraokeMode) }
+                        )
+                    }
                 }
             }
         }
@@ -2579,6 +2685,7 @@ private fun LandscapeFullPlayerLayout(
     isKaraokeMode: Boolean,
     showAutoClipHint: Boolean,
     isEqualizerEnabled: Boolean,
+    hiddenPlayerElements: Set<String> = emptySet(),
     downloadState: DownloadTaskState?,
     onSetShowLyrics: (Boolean) -> Unit,
     onToggleKaraoke: (Boolean) -> Unit,
@@ -2746,6 +2853,7 @@ private fun LandscapeFullPlayerLayout(
                             error = playback.lyricsError,
                             positionMsFlow = positionMsFlow,
                             isKaraokeMode = isKaraokeMode,
+                            showKaraokeToggle = !hiddenPlayerElements.contains("karaoke"),
                             onToggleKaraoke = onToggleKaraoke,
                             onSeekTo = { targetMs ->
                                 onSeekTo(targetMs)
@@ -2897,97 +3005,107 @@ private fun LandscapeFullPlayerLayout(
                         )
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .qwstursGlassSurface(RoundedCornerShape(100.dp), elevated = true)
-                            .padding(3.dp)
-                    ) {
-                        SegmentTabButton(
-                            label = "Обложка",
-                            selected = !showLyrics,
-                            onClick = { onSetShowLyrics(false) },
-                            testTag = "player_tab_cover"
-                        )
-                        SegmentTabButton(
-                            label = stringResource(R.string.lyrics_tab),
-                            selected = showLyrics,
-                            onClick = { onSetShowLyrics(true) },
-                            testTag = "player_tab_lyrics"
-                        )
+                    if (!hiddenPlayerElements.contains("lyrics-toggle")) {
+                        Row(
+                            modifier = Modifier
+                                .qwstursGlassSurface(RoundedCornerShape(100.dp), elevated = true)
+                                .padding(3.dp)
+                        ) {
+                            SegmentTabButton(
+                                label = "Обложка",
+                                selected = !showLyrics,
+                                onClick = { onSetShowLyrics(false) },
+                                testTag = "player_tab_cover"
+                            )
+                            SegmentTabButton(
+                                label = stringResource(R.string.lyrics_tab),
+                                selected = showLyrics,
+                                onClick = { onSetShowLyrics(true) },
+                                testTag = "player_tab_lyrics"
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.weight(1f))
 
-                    Text(
-                        text = formatSpeedLabel(playback.playbackSpeed),
-                        style = MonoTimeStyle,
-                        color = if (abs(playback.playbackSpeed - 1f) > 0.05f) MaterialTheme.colorScheme.primary else TextSecondary,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .clickable(onClick = onCyclePlaybackSpeed)
-                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                            .testTag("full_player_speed")
-                    )
-
-                    IconButton(
-                        onClick = onOpenEqualizer,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .testTag("full_player_equalizer")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Tune,
-                            contentDescription = "Эквалайзер",
-                            tint = if (isEqualizerEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(20.dp)
+                    if (!hiddenPlayerElements.contains("speed")) {
+                        Text(
+                            text = formatSpeedLabel(playback.playbackSpeed),
+                            style = MonoTimeStyle,
+                            color = if (abs(playback.playbackSpeed - 1f) > 0.05f) MaterialTheme.colorScheme.primary else TextSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable(onClick = onCyclePlaybackSpeed)
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag("full_player_speed")
                         )
                     }
 
-                    IconButton(
-                        onClick = onOpenQueue,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .testTag("full_player_queue_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.QueueMusic,
-                            contentDescription = stringResource(R.string.cd_queue),
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(21.dp)
-                        )
+                    if (!hiddenPlayerElements.contains("equalizer")) {
+                        IconButton(
+                            onClick = onOpenEqualizer,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .testTag("full_player_equalizer")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = "Эквалайзер",
+                                tint = if (isEqualizerEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
 
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(38.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .clickable(enabled = !track.isDownloaded && downloadState?.isDownloading != true) {
-                                onDownloadTrack(track)
-                            }
-                            .testTag("full_player_download")
-                    ) {
-                        when {
-                            downloadState?.isDownloading == true -> CircularProgressIndicator(
-                                progress = { downloadState.progress },
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
-                                color = Color.White
-                            )
-                            track.isDownloaded -> Icon(
-                                imageVector = Icons.Rounded.CheckCircle,
-                                contentDescription = "В офлайн-кэше",
-                                tint = SuccessGreen,
-                                modifier = Modifier.size(19.dp)
-                            )
-                            else -> Icon(
-                                imageVector = Icons.Rounded.Download,
-                                contentDescription = stringResource(R.string.cd_download),
+                    if (!hiddenPlayerElements.contains("queue")) {
+                        IconButton(
+                            onClick = onOpenQueue,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .testTag("full_player_queue_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.QueueMusic,
+                                contentDescription = stringResource(R.string.cd_queue),
                                 tint = Color.White.copy(alpha = 0.85f),
-                                modifier = Modifier.size(19.dp)
+                                modifier = Modifier.size(21.dp)
                             )
+                        }
+                    }
+
+                    if (!hiddenPlayerElements.contains("download")) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable(enabled = !track.isDownloaded && downloadState?.isDownloading != true) {
+                                    onDownloadTrack(track)
+                                }
+                                .testTag("full_player_download")
+                        ) {
+                            when {
+                                downloadState?.isDownloading == true -> CircularProgressIndicator(
+                                    progress = { downloadState.progress },
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                track.isDownloaded -> Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = "В офлайн-кэше",
+                                    tint = SuccessGreen,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                                else -> Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = stringResource(R.string.cd_download),
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -3032,23 +3150,25 @@ private fun LandscapeFullPlayerLayout(
                                 .clickable { onOpenArtist(track.artist) }
                         )
                     }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(15.dp))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(15.dp))
-                            .clickable(onClick = onToggleLike)
-                            .testTag("full_player_like")
-                    ) {
-                        Icon(
-                            imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
-                            contentDescription = stringResource(R.string.cd_like),
-                            tint = if (track.isLiked) LikedCoral else Color.White,
-                            modifier = Modifier.size(23.dp)
-                        )
+                    if (!hiddenPlayerElements.contains("like")) {
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(15.dp))
+                                .clickable(onClick = onToggleLike)
+                                .testTag("full_player_like")
+                        ) {
+                            Icon(
+                                imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
+                                contentDescription = stringResource(R.string.cd_like),
+                                tint = if (track.isLiked) LikedCoral else Color.White,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
                     }
                 }
 
@@ -3079,22 +3199,24 @@ private fun LandscapeFullPlayerLayout(
 
                 // Transport Controls Row: Shuffle · Prev · Play/Pause · Stop · Next · Repeat
                 Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    IconButton(
-                        onClick = onToggleShuffle,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .testTag("full_player_shuffle")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shuffle,
-                            contentDescription = stringResource(R.string.cd_shuffle),
-                            tint = if (playback.isShuffleEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.80f),
-                            modifier = Modifier.size(22.dp)
-                        )
+                    if (!hiddenPlayerElements.contains("shuffle")) {
+                        IconButton(
+                            onClick = onToggleShuffle,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .testTag("full_player_shuffle")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shuffle,
+                                contentDescription = stringResource(R.string.cd_shuffle),
+                                tint = if (playback.isShuffleEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.80f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
 
                     IconButton(
@@ -3122,25 +3244,27 @@ private fun LandscapeFullPlayerLayout(
                         modifier = Modifier.testTag("full_player_play_pause")
                     )
 
-                    IconButton(
-                        onClick = {
-                            if (playback.isPlaying) {
-                                onTogglePlayPause()
-                            }
-                            onSeekTo(0L)
-                        },
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .testTag("full_player_stop")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Stop,
-                            contentDescription = "Стоп",
-                            tint = Color.White.copy(alpha = 0.90f),
-                            modifier = Modifier.size(22.dp)
-                        )
+                    if (!hiddenPlayerElements.contains("stop")) {
+                        IconButton(
+                            onClick = {
+                                if (playback.isPlaying) {
+                                    onTogglePlayPause()
+                                }
+                                onSeekTo(0L)
+                            },
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .testTag("full_player_stop")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Stop,
+                                contentDescription = "Стоп",
+                                tint = Color.White.copy(alpha = 0.90f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
 
                     IconButton(
@@ -3157,18 +3281,20 @@ private fun LandscapeFullPlayerLayout(
                         )
                     }
 
-                    IconButton(
-                        onClick = onCycleRepeat,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .testTag("full_player_repeat")
-                    ) {
-                        Icon(
-                            imageVector = if (playback.repeatMode == RepeatModeState.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
-                            contentDescription = stringResource(R.string.cd_repeat),
-                            tint = if (playback.repeatMode != RepeatModeState.OFF) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.80f),
-                            modifier = Modifier.size(22.dp)
-                        )
+                    if (!hiddenPlayerElements.contains("repeat")) {
+                        IconButton(
+                            onClick = onCycleRepeat,
+                            modifier = Modifier
+                                .size(42.dp)
+                                .testTag("full_player_repeat")
+                        ) {
+                            Icon(
+                                imageVector = if (playback.repeatMode == RepeatModeState.ONE) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                                contentDescription = stringResource(R.string.cd_repeat),
+                                tint = if (playback.repeatMode != RepeatModeState.OFF) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.80f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
 
@@ -3197,6 +3323,210 @@ private fun LandscapeFullPlayerLayout(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerCustomizationOverlay(
+    hiddenElements: Set<String>,
+    onUpdate: (Set<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val allItems = PlayerCustomItem.entries
+    val hiddenItems = allItems.filter { hiddenElements.contains(it.id) }
+    val activeItems = allItems.filter { !hiddenElements.contains(it.id) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF06080E).copy(alpha = 0.84f))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .clickable(enabled = false) {}
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top center title banner
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF121622).copy(alpha = 0.94f))
+                    .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), RoundedCornerShape(18.dp))
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = "Кастомизация",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Text(
+                    text = "Нажмите кнопку справа чтобы убрать, или потяните слева направо на верёвочке чтобы вернуть",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(onClick = { onUpdate(emptySet()) }) {
+                        Text("Восстановить всё")
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        shape = RoundedCornerShape(100.dp)
+                    ) {
+                        Text("Готово")
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                // Left Tray: removed buttons with damped rope-swing drag
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(0.92f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF0F131E).copy(alpha = 0.92f))
+                        .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(18.dp))
+                        .padding(10.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = "Убранные кнопки",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White
+                    )
+                    Text(
+                        text = "Потяните вправо →",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                    if (hiddenItems.isEmpty()) {
+                        Text(
+                            text = "Все кнопки на месте",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                    } else {
+                        hiddenItems.forEach { item ->
+                            var dragOffset by remember(item.id) { mutableStateOf(Offset.Zero) }
+                            var dragVelX by remember(item.id) { mutableFloatStateOf(0f) }
+                            val targetAngle = (-dragVelX * 0.45f).coerceIn(-22f, 22f)
+                            val swingAngle by animateFloatAsState(
+                                targetValue = targetAngle,
+                                animationSpec = spring(dampingRatio = 0.48f, stiffness = Spring.StiffnessMediumLow),
+                                label = "ropeSwing_${item.id}"
+                            )
+                            val isDragging = abs(dragOffset.x) > 4f || abs(dragOffset.y) > 4f
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .offset { IntOffset(dragOffset.x.roundToInt(), dragOffset.y.roundToInt()) }
+                                    .graphicsLayer {
+                                        transformOrigin = TransformOrigin(0.5f, 0f)
+                                        rotationZ = swingAngle
+                                    }
+                                    .clip(RoundedCornerShape(100.dp))
+                                    .background(
+                                        if (dragOffset.x > 90f) MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
+                                        else Color.White.copy(alpha = 0.10f)
+                                    )
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isDragging) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.28f),
+                                        shape = RoundedCornerShape(100.dp)
+                                    )
+                                    .pointerInput(item.id, hiddenElements) {
+                                        detectDragGestures(
+                                            onDragEnd = {
+                                                if (dragOffset.x > 90f) {
+                                                    onUpdate(hiddenElements - item.id)
+                                                }
+                                                dragOffset = Offset.Zero
+                                                dragVelX = 0f
+                                            },
+                                            onDragCancel = {
+                                                dragOffset = Offset.Zero
+                                                dragVelX = 0f
+                                            }
+                                        ) { change, amount ->
+                                            change.consume()
+                                            dragOffset += amount
+                                            dragVelX = amount.x
+                                        }
+                                    }
+                                    .clickable { onUpdate(hiddenElements - item.id) }
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                Text(
+                                    text = item.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Right Column: active buttons in player
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .weight(1.08f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF0F131E).copy(alpha = 0.80f))
+                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                        .padding(10.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = "Сейчас в плеере",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                        color = Color.White
+                    )
+                    Text(
+                        text = "Нажмите чтобы убрать",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                    activeItems.forEach { item ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(100.dp))
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.16f))
+                                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), RoundedCornerShape(100.dp))
+                                .clickable { onUpdate(hiddenElements + item.id) }
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Text(
+                                text = item.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }

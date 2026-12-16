@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('qwsturs', {
   windowMinimize: () => ipcRenderer.invoke('window:minimize'),
   windowMaximize: () => ipcRenderer.invoke('window:maximize'),
   windowClose: () => ipcRenderer.invoke('window:close'),
+  windowGetSize: () => ipcRenderer.invoke('window:getSize'),
+  windowSetSize: (width, height) => ipcRenderer.invoke('window:setSize', { width, height }),
 
   // Initial state & persistence
   bootstrap: () => ipcRenderer.invoke('app:bootstrap'),

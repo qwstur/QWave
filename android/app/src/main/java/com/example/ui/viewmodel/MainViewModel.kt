@@ -1122,6 +1122,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.settingsStore.setPlayerStyle(style)
     }
 
+    fun setHiddenPlayerElements(hidden: Set<String>) = viewModelScope.launch {
+        repository.settingsStore.setHiddenPlayerElements(hidden)
+    }
+
+    fun togglePlayerElementHidden(id: String) = viewModelScope.launch {
+        repository.settingsStore.togglePlayerElementHidden(id)
+    }
+
+    fun resetHiddenPlayerElements() = viewModelScope.launch {
+        repository.settingsStore.setHiddenPlayerElements(emptySet())
+        showMessage("Все кнопки плеера восстановлены")
+    }
+
     fun setAnimationStyle(style: AnimationStyle) = viewModelScope.launch {
         repository.settingsStore.setAnimationStyle(style)
     }

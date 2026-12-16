@@ -6,6 +6,7 @@ import {
   PLAYLIST_COVER_ICONS,
   WAVE_MOODS,
   UI_SCALE_OPTIONS,
+  PLAYER_CUSTOM_ITEMS,
   formatTime,
   esc,
   coverSrc,
@@ -75,6 +76,8 @@ const state = {
   durationMs: 0,
   sourceLabel: '',
   fullscreenOpen: false,
+  fullscreenCustomizing: false,
+  windowSize: null,
   drawerOpen: false,
   drawerTab: 'lyrics',
   karaokeMode: false,
@@ -224,6 +227,18 @@ async function init() {
   state.localTracks = data.localTracks || [];
   state.storageStats = data.storageStats || {};
   window.qwsturs.getNetworkStatus().then(st => { state.networkStatus = st; }).catch(() => {});
+  if (window.qwsturs.windowGetSize) {
+    window.qwsturs.windowGetSize().then(sz => {
+      if (sz) state.windowSize = sz;
+    }).catch(() => {});
+  }
+  window.addEventListener('resize', () => {
+    state.windowSize = { width: window.innerWidth, height: window.innerHeight };
+    const wIn = document.getElementById('win-width-input');
+    const hIn = document.getElementById('win-height-input');
+    if (wIn && document.activeElement !== wIn) wIn.value = String(window.innerWidth);
+    if (hIn && document.activeElement !== hIn) hIn.value = String(window.innerHeight);
+  });
 
   applySettingsToDom();
   audio.setVolume(state.settings.volume ?? 0.85);
@@ -304,6 +319,27 @@ function applySettingsToDom() {
     btn.classList.toggle('active', isAct);
     btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
   });
+
+  const hiddenIds = new Set(Array.isArray(s.hiddenPlayerElements) ? s.hiddenPlayerElements : []);
+  fsEl.querySelectorAll('[data-custom-id]').forEach(el => {
+    const id = el.dataset.customId;
+    el.classList.toggle('fs-custom-hidden', hiddenIds.has(id));
+  });
+  const switcher = fsEl.querySelector('.fs-style-switcher');
+  if (switcher) {
+    const chips = [...switcher.querySelectorAll('.fs-style-chip')];
+    const allHidden = chips.length > 0 && chips.every(c => c.classList.contains('fs-custom-hidden'));
+    switcher.classList.toggle('fs-custom-hidden', allHidden);
+  }
+  const bottomTools = fsEl.querySelector('.fs-bottom-tools');
+  if (bottomTools) {
+    const tools = [...bottomTools.querySelectorAll('[data-custom-id]')];
+    const allHidden = tools.length > 0 && tools.every(t => t.classList.contains('fs-custom-hidden'));
+    bottomTools.classList.toggle('fs-custom-hidden', allHidden);
+  }
+  if (state.fullscreenCustomizing) {
+    renderFullscreenCustomizerTray();
+  }
 }
 
 async function refreshBootstrapData() {
@@ -316,6 +352,18 @@ async function refreshBootstrapData() {
   state.localTracks = data.localTracks || [];
   state.storageStats = data.storageStats || {};
   window.qwsturs.getNetworkStatus().then(st => { state.networkStatus = st; }).catch(() => {});
+  if (window.qwsturs.windowGetSize) {
+    window.qwsturs.windowGetSize().then(sz => {
+      if (sz) state.windowSize = sz;
+    }).catch(() => {});
+  }
+  window.addEventListener('resize', () => {
+    state.windowSize = { width: window.innerWidth, height: window.innerHeight };
+    const wIn = document.getElementById('win-width-input');
+    const hIn = document.getElementById('win-height-input');
+    if (wIn && document.activeElement !== wIn) wIn.value = String(window.innerWidth);
+    if (hIn && document.activeElement !== hIn) hIn.value = String(window.innerHeight);
+  });
   if (state.selectedPlaylistId && state.selectedPlaylistId !== '__LIKED__') {
     state.selectedPlaylistTracks = await window.qwsturs.getPlaylistTracks(state.selectedPlaylistId);
   }
@@ -2038,6 +2086,8 @@ function bindStaticControls() {
     };
   });
 
+  bindFullscreenCustomizer();
+
   const wf = document.getElementById('fs-waveform');
   let wfScrubbing = false;
   const scrubWaveform = (clientX) => {
@@ -2113,8 +2163,11 @@ async function handleGlobalClick(e) {
   if (lrcNode && lrcNode.dataset.lrcMs) {
     const targetMs = Number(lrcNode.dataset.lrcMs);
     audio.seekToMs(targetMs);
+    state.currentTimeMs = targetMs;
+    updateProgressUi();
+    syncActiveLyricLine();
     if (!audio.isPlaying && getCurrentTrack()) {
-      audio.togglePlay().catch(() => {});
+      audio.togglePlayPause().catch(() => {});
     }
     return;
   }
@@ -2557,6 +2610,45 @@ async function handleGlobalClick(e) {
     if (t) loadLyricsForTrack(t, true);
     return;
   }
+  if (action === 'set-window-preset') {
+    const w = Number(ui.dataset.w);
+    const h = Number(ui.dataset.h);
+    const res = await window.qwsturs.windowSetSize?.(w, h);
+    if (res) state.windowSize = res;
+    renderCurrentView(false);
+    showToast(`Размер окна: ${w}×${h}`);
+    return;
+  }
+  if (action === 'apply-window-size') {
+    const w = Number(document.getElementById('win-width-input')?.value) || 1280;
+    const h = Number(document.getElementById('win-height-input')?.value) || 820;
+    const res = await window.qwsturs.windowSetSize?.(w, h);
+    if (res) state.windowSize = res;
+    renderCurrentView(false);
+    showToast(`Размер окна: ${res?.width || w}×${res?.height || h}`);
+    return;
+  }
+  if (action === 'toggle-player-item') {
+    const id = ui.dataset.itemId;
+    if (id) {
+      const hidden = new Set(Array.isArray(state.settings.hiddenPlayerElements) ? state.settings.hiddenPlayerElements : []);
+      await setPlayerElementHidden(id, !hidden.has(id));
+      renderCurrentView(false);
+    }
+    return;
+  }
+  if (action === 'reset-player-custom') {
+    state.settings = await window.qwsturs.updateSettings({ hiddenPlayerElements: [] });
+    applySettingsToDom();
+    renderCurrentView(false);
+    showToast('Все кнопки плеера восстановлены');
+    return;
+  }
+  if (action === 'open-fs-customizer') {
+    setFullscreen(true);
+    setFullscreenCustomizeMode(true);
+    return;
+  }
   if (action === 'jump-queue') {
     state.currentIndex = Number(ui.dataset.qidx);
     loadAndPlayCurrent(true);
@@ -2618,6 +2710,8 @@ async function handleGlobalChange(e) {
     }
     if (key === 'ecoModeEnabled') {
       showToast(el.checked ? 'Эко-режим включён' : 'Эко-режим выключен');
+    } else if (key === 'discordRpcShowTelegram') {
+      showToast(el.checked ? 'Кнопка ТГК в Discord включена' : 'Кнопка ТГК в Discord скрыта');
     }
     if ((key === 'blockPhonkEnabled' || key === 'blockMadkidEnabled') && el.checked) {
       const blockFn = (t) =>
@@ -2746,6 +2840,9 @@ function toggleDrawer(tab) {
 
 function setFullscreen(open) {
   state.fullscreenOpen = open;
+  if (!open && state.fullscreenCustomizing) {
+    setFullscreenCustomizeMode(false);
+  }
   document.body.classList.toggle('fs-open', open);
   const fsEl = document.getElementById('fullscreen-player');
   fsEl.classList.toggle('is-open', open);
@@ -2758,6 +2855,223 @@ function setFullscreen(open) {
   syncVideoCanvasElement();
   scheduleVideoCanvasAutoShow();
   updateAutoClipFloatingLyric();
+}
+
+function getHiddenPlayerElementSet() {
+  return new Set(Array.isArray(state.settings.hiddenPlayerElements) ? state.settings.hiddenPlayerElements : []);
+}
+
+async function setPlayerElementHidden(customId, hidden) {
+  const set = getHiddenPlayerElementSet();
+  if (hidden) set.add(customId);
+  else set.delete(customId);
+  state.settings = await window.qwsturs.updateSettings({ hiddenPlayerElements: [...set] });
+  applySettingsToDom();
+  if (state.view === 'settings') renderCurrentView(false);
+}
+
+function renderFullscreenCustomizerTray() {
+  const listEl = document.getElementById('fs-customizer-tray-list');
+  if (!listEl) return;
+  const hiddenSet = getHiddenPlayerElementSet();
+  const hiddenItems = PLAYER_CUSTOM_ITEMS.filter(item => hiddenSet.has(item.id));
+  if (!hiddenItems.length) {
+    listEl.innerHTML = `<div class="fs-tray-empty">Все кнопки на месте. Нажмите на любую подсвеченную кнопку в плеере, чтобы убрать её сюда.</div>`;
+    return;
+  }
+  listEl.innerHTML = hiddenItems.map(item => `
+    <button
+      type="button"
+      class="fs-tray-chip"
+      data-tray-restore-id="${esc(item.id)}"
+      data-tray-restore-label="${esc(item.label)}"
+      title="Зажмите и перетащите на плеер, чтобы вернуть"
+    >${esc(item.label)}</button>
+  `).join('');
+}
+
+function setFullscreenCustomizeMode(enabled) {
+  state.fullscreenCustomizing = !!enabled;
+  const fsEl = document.getElementById('fullscreen-player');
+  const banner = document.getElementById('fs-customize-banner');
+  const tray = document.getElementById('fs-customizer-tray');
+  const btn = document.getElementById('fs-customize-btn');
+  if (!fsEl) return;
+
+  fsEl.classList.toggle('is-customizing', state.fullscreenCustomizing);
+  fsEl.classList.remove('is-restore-drop-ready');
+  if (banner) {
+    banner.classList.toggle('hidden', !state.fullscreenCustomizing);
+    banner.setAttribute('aria-hidden', state.fullscreenCustomizing ? 'false' : 'true');
+  }
+  if (tray) {
+    tray.classList.toggle('hidden', !state.fullscreenCustomizing);
+    tray.classList.toggle('is-drop-target', false);
+    tray.setAttribute('aria-hidden', state.fullscreenCustomizing ? 'false' : 'true');
+  }
+  if (btn) {
+    btn.classList.toggle('active', state.fullscreenCustomizing);
+    btn.setAttribute('aria-pressed', state.fullscreenCustomizing ? 'true' : 'false');
+  }
+  if (state.fullscreenCustomizing) {
+    renderFullscreenCustomizerTray();
+  }
+}
+
+function bindFullscreenCustomizer() {
+  const fsEl = document.getElementById('fullscreen-player');
+  const cornerBtn = document.getElementById('fs-customize-btn');
+  const doneBtn = document.getElementById('fs-customize-done');
+  const restoreAllBtn = document.getElementById('fs-customize-restore-all');
+  const tray = document.getElementById('fs-customizer-tray');
+  const trayList = document.getElementById('fs-customizer-tray-list');
+  if (!fsEl || !cornerBtn || !tray || !trayList) return;
+
+  cornerBtn.addEventListener('click', () => {
+    setFullscreenCustomizeMode(!state.fullscreenCustomizing);
+  });
+  doneBtn?.addEventListener('click', () => setFullscreenCustomizeMode(false));
+  restoreAllBtn?.addEventListener('click', async () => {
+    state.settings = await window.qwsturs.updateSettings({ hiddenPlayerElements: [] });
+    applySettingsToDom();
+    showToast('Все кнопки восстановлены');
+  });
+
+  // Intercept player button clicks while customizing so they toggle removal instead of triggering playback
+  fsEl.addEventListener('click', (e) => {
+    if (!state.fullscreenCustomizing) return;
+    if (e.target.closest('#fs-customize-btn, #fs-customize-banner, #fs-customizer-tray, #fs-close')) return;
+    const customTarget = e.target.closest('[data-custom-id]');
+    if (!customTarget) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const customId = customTarget.dataset.customId;
+    if (customId && !state._fsDragJustHandled) {
+      const label = customTarget.dataset.customLabel || customId;
+      setPlayerElementHidden(customId, true);
+      showToast(`Убрано: ${label}`);
+    }
+    state._fsDragJustHandled = false;
+  }, true);
+
+  const startRopeDrag = ({ mode, customId, label, sourceEl, startX, startY }) => {
+    let moved = false;
+    let curX = startX;
+    let curY = startY;
+    let prevX = startX;
+    let angle = 0;
+    let angVel = 0;
+    let rafId = 0;
+    let ghost = null;
+
+    const createGhost = () => {
+      ghost = document.createElement('div');
+      ghost.className = 'rope-drag-ghost';
+      ghost.textContent = label;
+      document.body.appendChild(ghost);
+      sourceEl?.classList.add('is-dragging-source');
+      stepPendulum();
+    };
+
+    const stepPendulum = () => {
+      if (!ghost) return;
+      const dx = curX - prevX;
+      prevX = curX;
+      const targetForce = Math.max(-24, Math.min(24, -dx * 0.45));
+      const accel = (targetForce - angle) * 0.16 - angVel * 0.24;
+      angVel += accel;
+      angle = Math.max(-22, Math.min(22, angle + angVel));
+      const tx = Math.round(curX - ghost.offsetWidth / 2);
+      const ty = Math.round(curY + 8);
+      ghost.style.transform = `translate3d(${tx}px, ${ty}px, 0) rotate(${angle.toFixed(2)}deg)`;
+      rafId = requestAnimationFrame(stepPendulum);
+    };
+
+    const updateDropZoneVisuals = () => {
+      const trayRect = tray.getBoundingClientRect();
+      const insideTray = curX <= trayRect.right + 20 && curY >= trayRect.top - 24 && curY <= trayRect.bottom + 24;
+      if (mode === 'restore') {
+        fsEl.classList.toggle('is-restore-drop-ready', !insideTray);
+      } else {
+        tray.classList.toggle('is-drop-target', insideTray);
+      }
+    };
+
+    const onMove = (ev) => {
+      curX = ev.clientX;
+      curY = ev.clientY;
+      if (!moved && Math.hypot(curX - startX, curY - startY) >= 6) {
+        moved = true;
+        createGhost();
+      }
+      if (moved) updateDropZoneVisuals();
+    };
+
+    const onEnd = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (ghost) {
+        ghost.remove();
+        ghost = null;
+      }
+      sourceEl?.classList.remove('is-dragging-source');
+      fsEl.classList.remove('is-restore-drop-ready');
+      tray.classList.remove('is-drop-target');
+
+      if (!moved) return;
+      state._fsDragJustHandled = true;
+      setTimeout(() => { state._fsDragJustHandled = false; }, 80);
+
+      const trayRect = tray.getBoundingClientRect();
+      const insideTray = curX <= trayRect.right + 20 && curY >= trayRect.top - 24 && curY <= trayRect.bottom + 24;
+      if (mode === 'restore') {
+        if (!insideTray) {
+          setPlayerElementHidden(customId, false);
+          showToast(`Возвращено: ${label}`);
+        }
+      } else if (mode === 'remove') {
+        if (insideTray) {
+          setPlayerElementHidden(customId, true);
+          showToast(`Убрано: ${label}`);
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
+  trayList.addEventListener('pointerdown', (e) => {
+    const chip = e.target.closest('[data-tray-restore-id]');
+    if (!chip || e.button !== 0) return;
+    e.preventDefault();
+    startRopeDrag({
+      mode: 'restore',
+      customId: chip.dataset.trayRestoreId,
+      label: chip.dataset.trayRestoreLabel || chip.dataset.trayRestoreId,
+      sourceEl: chip,
+      startX: e.clientX,
+      startY: e.clientY
+    });
+  });
+
+  fsEl.addEventListener('pointerdown', (e) => {
+    if (!state.fullscreenCustomizing || e.button !== 0) return;
+    if (e.target.closest('#fs-customize-btn, #fs-customize-banner, #fs-customizer-tray, #fs-close')) return;
+    const customTarget = e.target.closest('[data-custom-id]');
+    if (!customTarget) return;
+    startRopeDrag({
+      mode: 'remove',
+      customId: customTarget.dataset.customId,
+      label: customTarget.dataset.customLabel || customTarget.dataset.customId,
+      sourceEl: customTarget,
+      startX: e.clientX,
+      startY: e.clientY
+    });
+  }, true);
 }
 
 function openArtistOrPicker(artistStr, beforeOpen = null) {

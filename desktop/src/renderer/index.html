@@ -177,17 +177,34 @@
     <div id="fs-bg-art" class="fs-bg-art" aria-hidden="true"></div>
     <video id="fs-video-canvas" class="fs-video-canvas" muted loop playsinline aria-hidden="true"></video>
     <div class="fs-scrim" aria-hidden="true"></div>
+    <div id="fs-customize-banner" class="fs-customize-banner hidden" aria-hidden="true">
+      <div class="fs-customize-title">Кастомизация</div>
+      <div class="fs-customize-sub">Нажмите на элемент в плеере, чтобы убрать его, или перетащите с левой панели на верёвочке</div>
+      <div class="fs-customize-actions">
+        <button type="button" id="fs-customize-restore-all" class="btn btn-sm">Восстановить всё</button>
+        <button type="button" id="fs-customize-done" class="btn btn-primary btn-sm">Готово</button>
+      </div>
+    </div>
+
+    <aside id="fs-customizer-tray" class="fs-customizer-tray hidden" aria-label="Удалённые кнопки плеера" aria-hidden="true">
+      <div class="fs-customizer-tray-header">
+        <span class="fs-customizer-tray-title">Убранные кнопки</span>
+        <span class="fs-customizer-tray-hint">Зажмите и перетащите обратно</span>
+      </div>
+      <div id="fs-customizer-tray-list" class="fs-customizer-tray-list"></div>
+    </aside>
+
     <div class="fs-topbar">
       <button type="button" id="fs-close" class="fs-circle-btn" aria-label="Свернуть плеер" title="Свернуть плеер (Esc)">
         <svg class="ui-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
       <div class="fs-style-switcher" role="tablist" aria-label="Стиль плеера">
-        <button type="button" class="fs-style-chip" role="tab" aria-selected="true" data-style="IMMERSIVE_WAVEFORM">Волна</button>
-        <button type="button" class="fs-style-chip" role="tab" aria-selected="false" data-style="VINYL_DISC">Винил</button>
-        <button type="button" class="fs-style-chip" role="tab" aria-selected="false" data-style="LIQUID_GLASS">Стекло</button>
-        <button type="button" class="fs-style-chip" role="tab" aria-selected="false" data-style="CLASSIC">Классика</button>
+        <button type="button" class="fs-style-chip" role="tab" aria-selected="true" data-style="IMMERSIVE_WAVEFORM" data-custom-id="style-wave" data-custom-label="Волна">Волна</button>
+        <button type="button" class="fs-style-chip" role="tab" aria-selected="false" data-style="VINYL_DISC" data-custom-id="style-vinyl" data-custom-label="Винил">Винил</button>
+        <button type="button" class="fs-style-chip" role="tab" aria-selected="false" data-style="LIQUID_GLASS" data-custom-id="style-glass" data-custom-label="Стекло">Стекло</button>
+        <button type="button" class="fs-style-chip" role="tab" aria-selected="false" data-style="CLASSIC" data-custom-id="style-classic" data-custom-label="Классика">Классика</button>
       </div>
-      <span id="fs-source-pill" class="source-badge"></span>
+      <span id="fs-source-pill" class="source-badge" data-custom-id="source-badge" data-custom-label="Источник"></span>
     </div>
 
     <div class="fs-layout">
@@ -203,7 +220,7 @@
             <h1 id="fs-title" class="fs-title">—</h1>
             <button type="button" id="fs-artist" class="fs-artist fs-artist-btn" title="Открыть страницу артиста">—</button>
           </div>
-          <button type="button" id="fs-like" class="fs-heart-btn" aria-label="Мне нравится" aria-pressed="false" title="Мне нравится">
+          <button type="button" id="fs-like" class="fs-heart-btn" data-custom-id="like" data-custom-label="Лайк" aria-label="Мне нравится" aria-pressed="false" title="Мне нравится">
             <svg id="fs-like-svg" class="ui-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z"/></svg>
           </button>
         </div>
@@ -218,7 +235,7 @@
         </div>
 
         <div class="fs-transport">
-          <button type="button" id="fs-shuffle" class="ctrl-btn-lg" aria-label="Перемешать" aria-pressed="false" title="Перемешать">
+          <button type="button" id="fs-shuffle" class="ctrl-btn-lg" data-custom-id="shuffle" data-custom-label="Перемешать" aria-label="Перемешать" aria-pressed="false" title="Перемешать">
             <svg class="ui-icon" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
           </button>
           <button type="button" id="fs-prev" class="ctrl-btn-lg" aria-label="Предыдущий трек" title="Предыдущий">
@@ -230,20 +247,20 @@
           <button type="button" id="fs-next" class="ctrl-btn-lg" aria-label="Следующий трек" title="Следующий">
             <svg class="ui-icon" viewBox="0 0 24 24" width="28" height="28" fill="currentColor" aria-hidden="true"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
           </button>
-          <button type="button" id="fs-repeat" class="ctrl-btn-lg" aria-label="Повтор" aria-pressed="false" title="Повтор">
+          <button type="button" id="fs-repeat" class="ctrl-btn-lg" data-custom-id="repeat" data-custom-label="Повтор" aria-label="Повтор" aria-pressed="false" title="Повтор">
             <svg class="ui-icon" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
           </button>
         </div>
 
         <div class="fs-bottom-tools">
-          <button type="button" id="fs-speed" class="fs-tool-btn" aria-label="Скорость воспроизведения">1x</button>
-          <button type="button" id="fs-queue-btn" class="fs-tool-btn">Очередь</button>
-          <button type="button" id="fs-eq-btn" class="fs-tool-btn">Эквалайзер</button>
-          <div class="fs-vol-wrap">
+          <button type="button" id="fs-speed" class="fs-tool-btn" data-custom-id="speed" data-custom-label="Скорость" aria-label="Скорость воспроизведения">1x</button>
+          <button type="button" id="fs-queue-btn" class="fs-tool-btn" data-custom-id="queue" data-custom-label="Очередь">Очередь</button>
+          <button type="button" id="fs-eq-btn" class="fs-tool-btn" data-custom-id="equalizer" data-custom-label="Эквалайзер">Эквалайзер</button>
+          <div class="fs-vol-wrap" data-custom-id="volume" data-custom-label="Громкость">
             <svg class="ui-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
             <input id="fs-volume" type="range" min="0" max="100" value="85" class="vol-slider range-slider" aria-label="Громкость" />
           </div>
-          <button type="button" id="fs-lyrics-toggle" class="fs-tool-btn active" aria-pressed="true">
+          <button type="button" id="fs-lyrics-toggle" class="fs-tool-btn active" data-custom-id="lyrics-toggle" data-custom-label="Кнопка Текст" aria-pressed="true">
             <svg class="ui-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="4" y1="18" x2="17" y2="18"/></svg>
             <span>Текст</span>
           </button>
@@ -251,12 +268,12 @@
       </div>
 
       <!-- Integrated Fullscreen Live Synced Lyrics Column -->
-      <div id="fs-lyrics-col" class="fs-lyrics-col">
+      <div id="fs-lyrics-col" class="fs-lyrics-col" data-custom-id="lyrics-panel" data-custom-label="Весь текст">
         <div class="fs-lyrics-header">
           <span>Текст песни</span>
           <div style="display:flex;align-items:center;gap:8px;">
-            <button type="button" id="fs-karaoke-toggle" class="chip fs-karaoke-chip" aria-pressed="false" title="Режим караоке">Караоке</button>
-            <button type="button" id="fs-lyrics-refresh" class="icon-btn-sm" aria-label="Обновить текст песни" title="Обновить текст">
+            <button type="button" id="fs-karaoke-toggle" class="chip fs-karaoke-chip" data-custom-id="karaoke" data-custom-label="Караоке" aria-pressed="false" title="Режим караоке">Караоке</button>
+            <button type="button" id="fs-lyrics-refresh" class="icon-btn-sm" data-custom-id="lyrics-refresh" data-custom-label="Перезагрузка" aria-label="Обновить текст песни" title="Обновить текст">
               <svg class="ui-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
             </button>
           </div>
@@ -264,6 +281,11 @@
         <div id="fs-lyrics-scroll" class="fs-lyrics-scroll"></div>
       </div>
     </div>
+
+    <button type="button" id="fs-customize-btn" class="fs-customize-corner-btn" title="Кастомизация кнопок плеера" aria-label="Кастомизация кнопок плеера" aria-pressed="false">
+      <svg class="ui-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      <span>Кастомизация</span>
+    </button>
   </section>
 
   <!-- Context Menu (Playlists Right-Click) -->

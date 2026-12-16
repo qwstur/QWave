@@ -348,6 +348,20 @@ enum class AutoDownloadOnLikeMode(val label: String, val subtitle: String) {
     ALWAYS("Wi-Fi и мобильная сеть", "Сразу сохранять любой лайкнутый трек офлайн")
 }
 
+enum class PlayerCustomItem(val id: String, val label: String) {
+    SOURCE_BADGE("source-badge", "Источник"),
+    DOWNLOAD("download", "Скачать"),
+    LIKE("like", "Лайк"),
+    SHUFFLE("shuffle", "Перемешать"),
+    REPEAT("repeat", "Повтор"),
+    SPEED("speed", "Скорость"),
+    QUEUE("queue", "Очередь"),
+    EQUALIZER("equalizer", "Эквалайзер"),
+    LYRICS_TOGGLE("lyrics-toggle", "Кнопка Текст"),
+    KARAOKE("karaoke", "Караоке"),
+    STOP("stop", "Стоп (альбомн.)")
+}
+
 data class AppSettings(
     val themePreset: ThemePreset = ThemePreset.LIQUID_GLASS,
     val surfaceStyle: SurfaceStyle = SurfaceStyle.LIQUID_GLASS,
@@ -375,6 +389,7 @@ data class AppSettings(
     val airfryerModeEnabled: Boolean = false,
     val blockMadkidEnabled: Boolean = false,
     val blockPhonkEnabled: Boolean = false,
+    val hiddenPlayerElements: Set<String> = emptySet(),
     val equalizer: EqualizerSettings = EqualizerSettings(),
     val cloudSync: CloudSyncSettings = CloudSyncSettings()
 )

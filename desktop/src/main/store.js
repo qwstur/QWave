@@ -55,9 +55,12 @@ const DEFAULT_SETTINGS = {
   autoDownloadOnLike: 'OFF', // OFF | WIFI_ONLY | ALWAYS
   desktopNotifications: false,
   discordRpcEnabled: true,
+  discordRpcShowTelegram: true,
   minimizeToTray: true,
   autostartEnabled: false,
   autostartMinimized: false,
+  windowBounds: null,
+  hiddenPlayerElements: [],
   secretSettingsUnlocked: false,
   airfryerModeEnabled: false,
   blockMadkidEnabled: false,
