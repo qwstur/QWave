@@ -23,7 +23,7 @@ const YANDEX_OAUTH_URL = 'https://oauth.yandex.ru/authorize?response_type=token&
 
 const WEB_UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
 
-const HITMO_HOSTS = ['https://rus.hitmotop.com', 'https://eu.hitmotop.com'];
+const HITMO_HOSTS = ['https://eu.hitmotop.com', 'https://rus.hitmotop.com'];
 const SAAVN_HOSTS = ['https://saavn.sumit.co', 'https://jiosaavn-api-privatecvc2.vercel.app'];
 const PIPED_INSTANCES = [
   'https://pipedapi.kavin.rocks',
@@ -50,7 +50,8 @@ class StreamingEngine {
     this.store = store;
     this.preResolvedUrls = new Map(); // trackId -> { audioUrl, source, mimeType, headers, ts }
     this.resolvedCache = new Map();   // trackId -> { audioUrl, source, mimeType, headers, ts }
-    this.sourceCooldownUntil = new Map(); // sourceKey -> epochMs (90s cooldown on failures)
+    this.sourceCooldownUntil = new Map(); // sourceKey -> epochMs (short cooldown on repeated failures)
+    this.sourceFailCounts = new Map();    // sourceKey -> consecutive failure count
     this.inFlightResolves = new Map(); // trackId -> Promise
     this.inFlightDownloads = new Map(); // trackId|exclude -> { earlyPromise, finishPromise }
     this.activeCacheSessions = new Map(); // sessionKey -> session
@@ -72,10 +73,18 @@ class StreamingEngine {
   }
 
   markSourceFailed(sourceKey) {
-    this.sourceCooldownUntil.set(sourceKey, Date.now() + 90_000);
+    if (!sourceKey) return;
+    const count = (this.sourceFailCounts.get(sourceKey) || 0) + 1;
+    this.sourceFailCounts.set(sourceKey, count);
+    if (count >= 3) {
+      this.sourceCooldownUntil.set(sourceKey, Date.now() + 20_000);
+      this.sourceFailCounts.set(sourceKey, 0);
+    }
   }
 
   markSourceHealthy(sourceKey) {
+    if (!sourceKey) return;
+    this.sourceFailCounts.delete(sourceKey);
     this.sourceCooldownUntil.delete(sourceKey);
   }
 
@@ -263,7 +272,7 @@ class StreamingEngine {
         preferRangeChunked ? { Range: 'bytes=0-1048575' } : {}
       );
       if (preferRangeChunked && (!firstResp || (!firstResp.ok && firstResp.status !== 206))) {
-        try { firstResp?.body?.cancel?.(); } catch (_) {}
+        try { firstResp?.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
         firstResp = await this._fetchAudioStreamResponse(candidate);
       }
       if (!firstResp || (!firstResp.ok && firstResp.status !== 206) || !firstResp.body) {
@@ -273,7 +282,7 @@ class StreamingEngine {
       }
       const contentType = (firstResp.headers.get('content-type') || candidate.mimeType || '').toLowerCase();
       if (contentType.includes('text/html') || contentType.includes('mpegurl')) {
-        try { firstResp.body?.cancel?.(); } catch (_) {}
+        try { firstResp.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
         const fail = { failed: true, reason: `Unsupported content type: ${contentType}` };
         settleEarly(fail);
         return fail;
@@ -282,23 +291,25 @@ class StreamingEngine {
       const totalFromCr0 = cr0.includes('/') ? Number(cr0.split('/').pop()) : 0;
       let expectedLen = totalFromCr0 > 0 ? totalFromCr0 : (Number(firstResp.headers.get('content-length')) || 0);
       if (expectedLen > MAX_CACHEABLE_TRACK_BYTES) {
-        try { firstResp.body?.cancel?.(); } catch (_) {}
+        try { firstResp.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
         const large = { tooLarge: true };
         settleEarly(large);
         return large;
       }
       const minBytes = Number(track.durationMs || 0) >= 75_000 ? MIN_LONG_TRACK_BYTES : 16_384;
       if (expectedLen > 0 && expectedLen < minBytes) {
-        try { firstResp.body?.cancel?.(); } catch (_) {}
+        try { firstResp.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
         const fail = { failed: true, reason: `Incomplete or 30s preview (${expectedLen} bytes)` };
         settleEarly(fail);
         return fail;
       }
 
-      const ext = contentType.includes('webm') ? 'webm'
-        : contentType.includes('mp4') || contentType.includes('aac') || candidate.audioUrl.includes('.m4a') ? 'm4a'
-        : contentType.includes('ogg') ? 'ogg'
-        : contentType.includes('flac') ? 'flac'
+      const urlLower = String(candidate.audioUrl || '').toLowerCase();
+      const effectiveType = `${contentType} ${String(candidate.mimeType || '').toLowerCase()} ${decodeURIComponent(urlLower)}`;
+      const ext = effectiveType.includes('webm') ? 'webm'
+        : effectiveType.includes('mp4') || effectiveType.includes('aac') || urlLower.includes('.m4a') ? 'm4a'
+        : effectiveType.includes('ogg') ? 'ogg'
+        : effectiveType.includes('flac') ? 'flac'
         : 'mp3';
       const hash = this._trackHash(track.id);
       const sourceTag = String(candidate.source || 'ONLINE').replace(/[^a-zA-Z0-9_]/g, '_');
@@ -383,7 +394,7 @@ class StreamingEngine {
             segAbort.signal
           );
           if (!segResp || segResp.status !== 206 || !segResp.body) {
-            try { segResp?.body?.cancel?.(); } catch (_) {}
+            try { segResp?.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
             break;
           }
           const beforeSeg = received;
@@ -441,6 +452,25 @@ class StreamingEngine {
         }
         return { failed: true, reason: session.error };
       }
+
+      // Reject HTML/JSON error responses saved with an audio extension
+      try {
+        const fd = fs.openSync(partPath, 'r');
+        const headBuf = Buffer.alloc(64);
+        const n = fs.readSync(fd, headBuf, 0, 64, 0);
+        fs.closeSync(fd);
+        const headStr = headBuf.subarray(0, n).toString('utf8').trimStart().toLowerCase();
+        if (headStr.startsWith('<!doctype') || headStr.startsWith('<html') || headStr.startsWith('{"error')) {
+          try { fs.unlinkSync(partPath); } catch (_) {}
+          session.error = 'Non-audio response payload';
+          session.isFinished = true;
+          if (!earlySettled) {
+            earlySettled = true;
+            settleEarly({ failed: true, reason: session.error });
+          }
+          return { failed: true, reason: session.error };
+        }
+      } catch (_) {}
 
       this._deleteCachedStreamFiles(track.id, false);
       fs.renameSync(partPath, outPath);
@@ -820,15 +850,15 @@ class StreamingEngine {
       const audioUrl = `https://${host}/get-mp3/${sign}/${ts}${filePath}`;
 
       // Guard against 30-second Yandex preview clips returned without Plus
-      if (trackDurationMs >= 65_000) {
+      if (trackDurationMs === 0 || trackDurationMs >= 50_000) {
         try {
           const headResp = await this.fetchWithTimeout(audioUrl, {
             method: 'HEAD',
             headers: { Authorization: `OAuth ${token}` }
-          }, 1800);
+          }, 2200);
           const len = Number(headResp.headers.get('content-length') || 0);
           if (len > 0) {
-            if (len < 1_050_000 || len < Math.floor((trackDurationMs / 1000) * 7_500)) {
+            if (len < 950_000 || (trackDurationMs >= 65_000 && len < Math.floor((trackDurationMs / 1000) * 7_500))) {
               return null;
             }
           }
@@ -852,30 +882,32 @@ class StreamingEngine {
   // ---------------------------------------------------------------------------
   async fetchHitmoCandidates(query, limit = 12) {
     const encoded = encodeURIComponent(query);
-    return raceFirstNonEmpty(HITMO_HOSTS, async (host) => {
+    for (const host of HITMO_HOSTS) {
       try {
         const resp = await this.fetchWithTimeout(`${host}/search?q=${encoded}`, {
           headers: { Referer: `${host}/`, 'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.7' }
-        }, 3800);
-        if (!resp.ok) return [];
+        }, 3200);
+        if (!resp.ok) continue;
         const html = await resp.text();
-        return parseHitmoHtml(html, host, limit);
-      } catch (_) {
-        return [];
-      }
-    });
+        const parsed = parseHitmoHtml(html, host, limit);
+        if (parsed.length > 0) return parsed;
+      } catch (_) {}
+    }
+    return [];
   }
 
   async searchHitmo(query, limit = 12) {
     const cands = await this.fetchHitmoCandidates(query, limit);
     return cands.map(c => {
       const id = `hm_${c.id}`;
+      let referer = 'https://rus.hitmotop.com/';
+      try { referer = `${new URL(c.mp3Url).origin}/`; } catch (_) {}
       this.putPreResolved(id, {
         audioUrl: c.mp3Url,
         source: 'HITMO',
         sourceLabel: 'Hitmo · MP3',
         mimeType: 'audio/mpeg',
-        headers: { Referer: 'https://rus.hitmotop.com/' }
+        headers: { Referer: referer }
       });
       return {
         id,
@@ -890,7 +922,7 @@ class StreamingEngine {
     });
   }
 
-  async resolveHitmo(artist, title, durationMs) {
+  async resolveHitmo(artist, title, durationMs, preferUncensored = true) {
     const cleanT = cleanTitle(title);
     const cleanA = cleanArtist(artist);
     let cands = await this.fetchHitmoCandidates(`${cleanA} ${cleanT}`.trim(), 10);
@@ -899,16 +931,18 @@ class StreamingEngine {
     }
     if (!cands.length) return null;
     const ranked = cands
-      .map(c => ({ c, score: scoreCandidate(c.title, c.artist, c.durationMs, title, cleanT, cleanA, durationMs) }))
+      .map(c => ({ c, score: scoreCandidate(c.title, c.artist, c.durationMs, title, cleanT, cleanA, durationMs, preferUncensored) }))
       .sort((a, b) => b.score - a.score);
     const best = ranked.find(r => r.score >= 38)?.c;
     if (!best) return null;
+    let referer = 'https://rus.hitmotop.com/';
+    try { referer = `${new URL(best.mp3Url).origin}/`; } catch (_) {}
     return {
       audioUrl: best.mp3Url,
       source: 'HITMO',
       sourceLabel: 'Hitmo · MP3',
       mimeType: 'audio/mpeg',
-      headers: { Referer: 'https://rus.hitmotop.com/' }
+      headers: { Referer: referer }
     };
   }
 
@@ -1290,6 +1324,7 @@ class StreamingEngine {
       '--no-playlist',
       '--no-warnings',
       '--js-runtimes', 'node',
+      '--remote-components', 'ejs:github',
       '-f', 'bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[protocol^=http]/bestaudio',
       '--print', '%(id)s\t%(ext)s\t%(duration)s\t%(http_headers)j\t%(url)s'
     ];
@@ -1532,8 +1567,8 @@ class StreamingEngine {
 
   async verifyStreamPlayable(res, durationMs = 0) {
     if (!res || !res.audioUrl || !res.audioUrl.startsWith('http')) return false;
-    // Skip probe for yt-dlp signed URLs with short signatures that are already verified by yt-dlp
-    if (res.source === 'YTDLP') return true;
+    // Skip probe for yt-dlp TVHTML5/WEB URLs, but verify mobile/VISIONOS fallback clients against 1MB PoToken cliff
+    if (res.source === 'YTDLP' && !/[?&]c=(?:VISIONOS|IOS|ANDROID)\b/i.test(res.audioUrl)) return true;
     try {
       const headers = {
         'User-Agent': WEB_UA,
@@ -1542,7 +1577,7 @@ class StreamingEngine {
       if (!String(res.mimeType || '').includes('mpegURL')) {
         headers.Range = 'bytes=0-1023';
       }
-      const resp = await this.fetchWithTimeout(res.audioUrl, { headers, redirect: 'follow' }, 2600);
+      const resp = await this.fetchWithTimeout(res.audioUrl, { headers, redirect: 'follow' }, 3800);
       if (!resp.ok && resp.status !== 206) return false;
       const ctype = String(resp.headers.get('content-type') || '').toLowerCase();
       if (ctype.includes('text/html') || ctype.includes('application/json')) return false;
@@ -1552,17 +1587,19 @@ class StreamingEngine {
       const totalBytes = totalFromCr > 0 ? totalFromCr : (resp.status === 200 ? cl : 0);
       if (totalBytes > 0 && totalBytes < 20_000) return false;
       if (totalBytes > 0 && Number(durationMs) >= 65_000 && totalBytes < 1_050_000) return false;
-      try { resp.body?.cancel?.(); } catch (_) {}
-      // YouTube PoToken-blocked IOS/ANDROID URLs serve byte 0..1048575 cleanly, then 403 at byte 1048576 (1 minute!)
+      try { resp.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
+      // YouTube PoToken-blocked IOS/ANDROID URLs serve byte 0..1048575 (and even 1048576+1KB), then 403 deeper into the stream
       if (totalBytes > 1_100_000 && /googlevideo\.com/i.test(res.audioUrl)) {
-        const probe1mHeaders = {
+        const probeStart = Math.max(1_310_720, totalBytes - 1024);
+        const probeEnd = Math.min(totalBytes - 1, probeStart + 1023);
+        const probeTailHeaders = {
           'User-Agent': WEB_UA,
           ...(res.headers || {}),
-          Range: 'bytes=1048576-1049599'
+          Range: `bytes=${probeStart}-${probeEnd}`
         };
-        const resp1m = await this.fetchWithTimeout(res.audioUrl, { headers: probe1mHeaders, redirect: 'follow' }, 2400);
-        try { resp1m.body?.cancel?.(); } catch (_) {}
-        if (!resp1m.ok && resp1m.status !== 206) return false;
+        const respTail = await this.fetchWithTimeout(res.audioUrl, { headers: probeTailHeaders, redirect: 'follow' }, 3200);
+        try { respTail.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
+        if (!respTail.ok && respTail.status !== 206) return false;
       }
       return true;
     } catch (_) {
@@ -1760,7 +1797,7 @@ class StreamingEngine {
         if (!q) return null;
         const hits = await this.searchYandex(q, 5).catch(() => []);
         const best = hits
-          .map(h => ({ h, score: scoreCandidate(h.title, h.artist, h.durationMs, track.title, cleanT, cleanA, track.durationMs) }))
+          .map(h => ({ h, score: scoreCandidate(h.title, h.artist, h.durationMs, track.title, cleanT, cleanA, track.durationMs, preferUncensored) }))
           .sort((a, b) => b.score - a.score)
           .find(r => r.score >= 52)?.h;
         if (!best?.yandexId) return null;
@@ -1776,7 +1813,7 @@ class StreamingEngine {
     if (!excludeSources.has('HITMO') && !this.isSourceCoolingDown('HITMO')) {
       racers.push({
         key: 'HITMO',
-        run: () => this.resolveHitmo(track.artist, track.title, track.durationMs)
+        run: () => this.resolveHitmo(track.artist, track.title, track.durationMs, preferUncensored)
       });
     }
     const nativeYtId = (track.source === 'YTDLP' || track.source === 'INNERTUBE' || track.source === 'PIPED' || String(track.id || '').startsWith('yt_'))
@@ -1822,7 +1859,20 @@ class StreamingEngine {
     // If every source happened to be on cooldown, clear cooldowns and retry core non-excluded sources
     if (racers.length === 0) {
       this.sourceCooldownUntil.clear();
-      if (!excludeSources.has('HITMO')) racers.push({ key: 'HITMO', run: () => this.resolveHitmo(track.artist, track.title, track.durationMs) });
+      this.sourceFailCounts.clear();
+      if (!excludeSources.has('HITMO')) racers.push({ key: 'HITMO', run: () => this.resolveHitmo(track.artist, track.title, track.durationMs, preferUncensored) });
+      if (!excludeSources.has('INNERTUBE')) {
+        racers.push({
+          key: 'INNERTUBE',
+          run: async () => {
+            const cleanT = cleanTitle(track.title);
+            const cleanA = cleanArtist(track.artist);
+            const vid = nativeYtId || await this.innerTube.findBestVideoId(track.artist, track.title, cleanA, cleanT, track.durationMs);
+            if (!vid) return null;
+            return this.innerTube.resolvePlayerStream(vid, track.durationMs);
+          }
+        });
+      }
       if (!excludeSources.has('SAAVN')) racers.push({ key: 'SAAVN', run: () => this.resolveSaavn(track.artist, track.title, track.durationMs) });
       if (!excludeSources.has('SOUNDCLOUD')) racers.push({ key: 'SOUNDCLOUD', run: () => this.resolveSoundCloud(track.artist, track.title, track.durationMs) });
       if (!excludeSources.has('INVIDIOUS')) racers.push({ key: 'INVIDIOUS', run: () => this.resolveInvidious(track.artist, track.title, track.youtubeVideoId) });
@@ -1858,7 +1908,7 @@ class StreamingEngine {
                 if (String(res.mimeType || '').includes('mpegURL') || res.audioUrl.includes('.m3u8')) {
                   return null;
                 }
-                if (r.key === 'HITMO' || r.key === 'AUDIUS' || r.key === 'INNERTUBE' || r.key === 'PIPED' || r.key === 'INVIDIOUS') {
+                if (r.key === 'HITMO' || r.key === 'AUDIUS' || r.key === 'INNERTUBE' || r.key === 'PIPED' || r.key === 'INVIDIOUS' || r.key === 'YTDLP') {
                   const ok = await this.verifyStreamPlayable(res, track.durationMs);
                   if (!ok) {
                     this.markSourceFailed(r.key);
@@ -1875,7 +1925,7 @@ class StreamingEngine {
               return null;
             })
         ),
-        15000
+        20000
       );
     } finally {
       ytAbort.abort();
@@ -1916,11 +1966,14 @@ class StreamingEngine {
     this.resolvedCache.set(track.id, entry);
     const dlRes = await this._downloadCandidateToStreamCache(track, entry);
     if (dlRes.cached) return dlRes.cached;
-    return {
-      ...entry,
-      isLocal: false,
-      proxyUrl: `qwsturs-media://proxy?id=${encodeURIComponent(track.id)}`
-    };
+    if (dlRes.tooLarge) {
+      return {
+        ...entry,
+        isLocal: false,
+        proxyUrl: `qwsturs-media://proxy?id=${encodeURIComponent(track.id)}`
+      };
+    }
+    throw new Error(dlRes.reason || 'Не удалось скачать версию без цензуры');
   }
 
   async resolveVideoCanvas(track) {
@@ -2232,6 +2285,8 @@ function parseHitmoHtml(html, baseHost, limit) {
     else if (u.startsWith('/')) u = `${baseHost}${u}`;
     else if (u.startsWith('http://')) u = u.replace(/^http:\/\//, 'https://');
     if (!u.startsWith('https://') || seen.has(u)) continue;
+    // Skip Hitmo 30-second snippet URLs (/get/cuts/) so only full tracks resolve
+    if (u.includes('/get/cuts/')) continue;
     seen.add(u);
 
     const title = decodeHtmlEntities(obj.title || '');
@@ -2278,7 +2333,7 @@ function transliterateRu(str) {
   return (str || '').toLowerCase().split('').map(c => map[c] ?? c).join('');
 }
 
-function scoreCandidate(candTitle, candArtist, candDurMs, rawTargetTitle, cleanT, cleanA, targetDurMs) {
+function scoreCandidate(candTitle, candArtist, candDurMs, rawTargetTitle, cleanT, cleanA, targetDurMs, preferUncensored = true) {
   const norm = (s) => (s || '').toLowerCase().replace(/[ё]/g, 'е');
   const normFlex = (s) => norm(s).replace(/[э]/g, 'е').replace(/([а-яa-z])а([а-яa-z]*)$/g, '$1$2');
   const cT = norm(candTitle);
@@ -2327,8 +2382,12 @@ function scoreCandidate(candTitle, candArtist, candDurMs, rawTargetTitle, cleanT
     if (diffSec <= 6) score += 20;
     else if (diffSec > 45) score -= 25;
   }
-  if (/\b(?:clean|censored|radio\s*edit)\b|без\s+мата|цензур/i.test(cT)) score -= 40;
-  if (/\b(?:explicit|uncensored)\b|без\s+цензуры|оригинал/i.test(cT)) score += 18;
+  if (preferUncensored !== false) {
+    if (/\b(?:clean|censored|radio\s*edit)\b|без\s+мата|цензур/i.test(cT)) score -= 40;
+    if (/\b(?:explicit|uncensored)\b|без\s+цензуры|оригинал/i.test(cT)) score += 18;
+  } else {
+    if (/\b(?:clean|censored|radio\s*edit)\b|без\s+мата|цензур/i.test(cT)) score += 12;
+  }
   return score;
 }
 

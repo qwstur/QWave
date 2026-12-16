@@ -23,20 +23,47 @@ function getElectron() {
 
 /**
  * Uses Electron net.fetch so Chromium's session proxy rules (e.g. FlClash 127.0.0.1:7890)
- * apply uniformly to Yandex API, streaming, downloads, and playlist imports.
+ * and browser TLS fingerprint apply cleanly, with safe fallback to Node fetch.
  */
-function appFetch(url, options = {}) {
-  if (directBypassVpn) {
-    return globalThis.fetch(url, options);
-  }
+async function appFetch(url, options = {}) {
   const el = getElectron();
-  if (el && el.net && typeof el.net.fetch === 'function' && el.app?.isReady?.()) {
-    return el.net.fetch(url, options);
+  const hasNetFetch = !!(el && el.net && typeof el.net.fetch === 'function' && el.app?.isReady?.());
+  const isHitmo = /hitmotop\.com|hitmcdn\.com/i.test(String(url || ''));
+
+  if (directBypassVpn && !isHitmo) {
+    try {
+      const resp = await globalThis.fetch(url, options);
+      if (resp && resp.status !== 403) return resp;
+      if (hasNetFetch && !options?.signal?.aborted) {
+        try {
+          const netResp = await el.net.fetch(url, options);
+          if (netResp && netResp.status !== 403) return netResp;
+        } catch (_) {}
+      }
+      return resp;
+    } catch (err) {
+      if (hasNetFetch && !options?.signal?.aborted) {
+        return el.net.fetch(url, options);
+      }
+      throw err;
+    }
+  }
+  if (hasNetFetch) {
+    try {
+      return await el.net.fetch(url, options);
+    } catch (err) {
+      if (!options?.signal?.aborted && directBypassVpn) {
+        return globalThis.fetch(url, options);
+      }
+      throw err;
+    }
   }
   return globalThis.fetch(url, options);
 }
 
-function probeLocalProxy(host, port, timeoutMs = 180) {
+const _proxyHealthCache = new Map(); // proxyUrl -> { ok, ts }
+
+function probeLocalProxy(host, port, timeoutMs = 1200) {
   return new Promise((resolve) => {
     const socket = tcp.createConnection({ host, port });
     let done = false;
@@ -47,7 +74,14 @@ function probeLocalProxy(host, port, timeoutMs = 180) {
       resolve(ok);
     };
     socket.setTimeout(timeoutMs);
-    socket.once('connect', () => finish(true));
+    socket.once('connect', () => {
+      // Verify the local proxy actually forwards HTTP CONNECT rather than hanging dead
+      socket.write('CONNECT www.youtube.com:443 HTTP/1.1\r\nHost: www.youtube.com:443\r\n\r\n');
+    });
+    socket.once('data', (chunk) => {
+      const line = String(chunk || '').split('\r\n')[0];
+      finish(/\b200\b/.test(line));
+    });
     socket.once('timeout', () => finish(false));
     socket.once('error', () => finish(false));
   });
@@ -70,9 +104,15 @@ async function detectAutoProxyUrl() {
   // FlClash / Clash default mixed & HTTP/SOCKS ports
   const candidates = [7890, 7891, 10809, 10808, 20171];
   for (const port of candidates) {
-    if (await probeLocalProxy('127.0.0.1', port)) {
-      return `http://127.0.0.1:${port}`;
+    const proxyUrl = `http://127.0.0.1:${port}`;
+    const cached = _proxyHealthCache.get(proxyUrl);
+    if (cached && Date.now() - cached.ts < 45_000) {
+      if (cached.ok) return proxyUrl;
+      continue;
     }
+    const ok = await probeLocalProxy('127.0.0.1', port);
+    _proxyHealthCache.set(proxyUrl, { ok, ts: Date.now() });
+    if (ok) return proxyUrl;
   }
   return null;
 }

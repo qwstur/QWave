@@ -775,7 +775,11 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
     state.isResolving = false;
     state.sourceLabel = 'Ошибка';
     updatePlayerChrome();
-    showToast(err.message || 'Не удалось воспроизвести трек');
+    const rawMsg = String(err?.message || '');
+    const friendlyMsg = /no supported source|NotSupportedError/i.test(rawMsg)
+      ? 'Не удалось загрузить аудиопоток — попробуйте другой трек'
+      : (rawMsg || 'Не удалось воспроизвести трек');
+    showToast(friendlyMsg);
     if (state.isWaveMode && state.queue.length > 1) {
       setTimeout(() => {
         if (attemptId === state.playAttemptId) playNextTrack(true, { fromWatchdog: true });

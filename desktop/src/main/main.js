@@ -92,20 +92,6 @@ const activeDownloads = new Set();
 let playlistDownloadState = { active: false, cancelled: false, playlistId: null };
 let networkStatus = { mode: 'auto', active: false, url: null, label: 'Системное / прямое' };
 
-// Single-instance lock so clicking the Linux launcher icon focuses existing window
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
-  app.on('second-instance', () => {
-    if (mainWindow) {
-      if (!mainWindow.isVisible()) mainWindow.show();
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
-  });
-}
-
 function getAssetPath(...parts) {
   return path.join(__dirname, '..', '..', 'assets', ...parts);
 }
