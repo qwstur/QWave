@@ -22,6 +22,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const { Readable } = require('stream');
+const { execFile } = require('child_process');
 
 const { AppStore } = require('./store');
 const { StreamingEngine, guessMimeFromPath, WEB_UA } = require('./streamingEngine');
@@ -885,6 +886,133 @@ async function downloadTrackOffline(track) {
   }
 }
 
+function getEffectiveExportFolder() {
+  const configured = String(store.getSettings()?.exportFolder || '').trim();
+  if (configured) return configured;
+  let musicDir = '';
+  try { musicDir = app.getPath('music'); } catch (_) {}
+  if (!musicDir) musicDir = path.join(os.homedir(), 'Music');
+  return path.join(musicDir, 'QWave');
+}
+
+function sanitizeExportName(raw, fallback = 'Track') {
+  const cleaned = String(raw || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (cleaned || fallback).slice(0, 120);
+}
+
+async function resolveCoverBytesForExport(coverUrl) {
+  const raw = String(coverUrl || '').trim();
+  if (!raw) return null;
+  if (raw.startsWith('qwsturs-media://local')) {
+    try {
+      const localCover = new URL(raw).searchParams.get('path');
+      if (localCover && fs.existsSync(localCover)) {
+        const ext = path.extname(localCover).toLowerCase();
+        const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+        return { buf: fs.readFileSync(localCover), mime };
+      }
+    } catch (_) {}
+  }
+  return fetchOrLoadCoverBuffer(raw);
+}
+
+async function exportTrackToFolder(track) {
+  if (!track || !track.id) throw new Error('Некорректный трек');
+  const exportDir = getEffectiveExportFolder();
+  fs.mkdirSync(exportDir, { recursive: true });
+
+  const baseName = `${sanitizeExportName(track.artist, 'Unknown')} - ${sanitizeExportName(track.title, 'Track')}`;
+  const outMp3 = path.join(exportDir, `${baseName}.mp3`);
+
+  // 1. Ensure local source audio file is ready
+  let srcPath = store.findLocalFileForTrack(track);
+  let tempSrcPath = null;
+  if (!srcPath) {
+    const resolved = await streaming.resolveStreamForTrack(track, { waitForComplete: true });
+    if (resolved?.isLocal && resolved.localFilePath && fs.existsSync(resolved.localFilePath)) {
+      srcPath = resolved.localFilePath;
+    } else if (resolved?.audioUrl?.startsWith('http')) {
+      const hdrs = { 'User-Agent': WEB_UA, ...(resolved.headers || {}) };
+      const resp = resolved.usedProxyUrl
+        ? await fetchViaHttpProxy(resolved.audioUrl, resolved.usedProxyUrl, hdrs)
+        : await appFetch(resolved.audioUrl, { headers: hdrs, redirect: 'follow' });
+      if (!resp || !resp.ok) throw new Error(`Сервер вернул код ${resp?.status || 'net'}`);
+      const ctype = String(resp.headers.get('content-type') || resolved.mimeType || '').toLowerCase();
+      const ext = ctype.includes('mp4') || ctype.includes('aac') ? 'm4a' : ctype.includes('webm') ? 'webm' : 'mp3';
+      tempSrcPath = path.join(exportDir, `.tmp_${Date.now()}.${ext}`);
+      fs.writeFileSync(tempSrcPath, Buffer.from(await resp.arrayBuffer()));
+      srcPath = tempSrcPath;
+    }
+  }
+  if (!srcPath || !fs.existsSync(srcPath)) {
+    throw new Error('Не удалось получить аудиофайл для сохранения');
+  }
+
+  // 2. Fetch and write cover image into exportDir
+  let coverPath = null;
+  try {
+    const cover = await resolveCoverBytesForExport(track.coverUrl);
+    if (cover?.buf && cover.buf.length > 64) {
+      const coverExt = cover.mime === 'image/png' ? 'png' : cover.mime === 'image/webp' ? 'webp' : 'jpg';
+      coverPath = path.join(exportDir, `${baseName}.${coverExt}`);
+      fs.writeFileSync(coverPath, cover.buf);
+    }
+  } catch (_) {}
+
+  // 3. Convert/remux to .mp3 with ID3v2 tags + embedded cover art via ffmpeg (or copy fallback)
+  const srcExt = path.extname(srcPath).toLowerCase();
+  const ffArgs = ['-y', '-i', srcPath];
+  if (coverPath && fs.existsSync(coverPath)) {
+    ffArgs.push('-i', coverPath, '-map', '0:a', '-map', '1:v', '-disposition:v', 'attached_pic');
+  } else {
+    ffArgs.push('-map', '0:a');
+  }
+  if (srcExt === '.mp3') {
+    ffArgs.push('-c:a', 'copy');
+  } else {
+    ffArgs.push('-c:a', 'libmp3lame', '-b:a', '320k');
+  }
+  if (coverPath && fs.existsSync(coverPath)) {
+    ffArgs.push('-c:v', 'mjpeg');
+  }
+  ffArgs.push(
+    '-id3v2_version', '3',
+    '-metadata', `title=${String(track.title || '')}`,
+    '-metadata', `artist=${String(track.artist || '')}`,
+    '-metadata', `album=${String(track.album || 'QWave')}`,
+    outMp3
+  );
+
+  const ffmpegOk = await new Promise((resolve) => {
+    const basePath = process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+    const macExtras = process.platform === 'darwin' ? ':/opt/homebrew/bin:/usr/local/bin' : '';
+    execFile('ffmpeg', ffArgs, { timeout: 60_000, env: { ...process.env, PATH: `${basePath}${macExtras}` } }, (err) => {
+      resolve(!err && fs.existsSync(outMp3) && fs.statSync(outMp3).size > 8192);
+    });
+  });
+
+  let finalAudioPath = outMp3;
+  if (!ffmpegOk) {
+    finalAudioPath = srcExt === '.mp3' ? outMp3 : path.join(exportDir, `${baseName}${srcExt || '.mp3'}`);
+    fs.copyFileSync(srcPath, finalAudioPath);
+  }
+
+  if (tempSrcPath) {
+    try { fs.unlinkSync(tempSrcPath); } catch (_) {}
+  }
+
+  return {
+    folder: exportDir,
+    audioPath: finalAudioPath,
+    mp3Name: path.basename(finalAudioPath),
+    coverPath,
+    coverName: coverPath ? path.basename(coverPath) : null
+  };
+}
+
 // -----------------------------------------------------------------------------
 // IPC Handlers
 // -----------------------------------------------------------------------------
@@ -911,19 +1039,27 @@ function registerIpcHandlers() {
     return { width: bounds.width, height: bounds.height, maximized: false };
   });
 
-  ipcMain.handle('app:bootstrap', () => ({
-    session: store.getSession(),
-    settings: store.getSettings(),
-    playlists: store.getPlaylists(),
-    likedTracks: store.getLikedTracks(),
-    recentTracks: store.getRecentTracks(),
-    downloadedTracks: store.getDownloadedTracks(),
-    localTracks: store.getLocalLibraryTracks(),
-    storageStats: store.getStorageStats()
-  }));
+  ipcMain.handle('app:bootstrap', () => {
+    streaming.getSoundCloudClientId().catch(() => {});
+    return {
+      session: store.getSession(),
+      settings: store.getSettings(),
+      defaultExportFolder: getEffectiveExportFolder(),
+      playlists: store.getPlaylists(),
+      likedTracks: store.getLikedTracks(),
+      recentTracks: store.getRecentTracks(),
+      downloadedTracks: store.getDownloadedTracks(),
+      localTracks: store.getLocalLibraryTracks(),
+      storageStats: store.getStorageStats()
+    };
+  });
 
   ipcMain.handle('settings:update', async (_e, patch) => {
     const updated = store.updateSettings(patch || {});
+    if (patch && patch.preferUncensored !== undefined) {
+      streaming.resolvedCache.clear();
+      streaming.preResolvedUrls.clear();
+    }
     if (patch && (patch.proxyMode !== undefined || patch.proxyUrl !== undefined)) {
       networkStatus = await applyProxySettings(updated);
     }
@@ -1198,6 +1334,24 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('download:track', (_e, track) => downloadTrackOffline(track));
+  ipcMain.handle('export:track', (_e, track) => exportTrackToFolder(track));
+  ipcMain.handle('export:pickFolder', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Выберите папку для скачивания MP3 и обложек',
+      defaultPath: getEffectiveExportFolder(),
+      properties: ['openDirectory', 'createDirectory']
+    });
+    if (res.canceled || !res.filePaths[0]) return null;
+    const folder = res.filePaths[0];
+    store.updateSettings({ exportFolder: folder });
+    return folder;
+  });
+  ipcMain.handle('export:openFolder', async () => {
+    const dir = getEffectiveExportFolder();
+    fs.mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
+    return dir;
+  });
 
   ipcMain.handle('download:cancelPlaylist', () => {
     if (playlistDownloadState.active) {

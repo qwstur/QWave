@@ -227,6 +227,7 @@ async function init() {
   state.downloadedTracks = data.downloadedTracks || [];
   state.localTracks = data.localTracks || [];
   state.storageStats = data.storageStats || {};
+  state.defaultExportFolder = data.defaultExportFolder || '';
   window.qwsturs.getNetworkStatus().then(st => { state.networkStatus = st; }).catch(() => {});
   if (window.qwsturs.windowGetSize) {
     window.qwsturs.windowGetSize().then(sz => {
@@ -352,6 +353,7 @@ async function refreshBootstrapData() {
   state.downloadedTracks = data.downloadedTracks || [];
   state.localTracks = data.localTracks || [];
   state.storageStats = data.storageStats || {};
+  state.defaultExportFolder = data.defaultExportFolder || '';
   window.qwsturs.getNetworkStatus().then(st => { state.networkStatus = st; }).catch(() => {});
   if (window.qwsturs.windowGetSize) {
     window.qwsturs.windowGetSize().then(sz => {
@@ -1996,6 +1998,10 @@ function bindStaticControls() {
     const t = getCurrentTrack();
     if (t) handleDownloadTrack(t);
   };
+  document.getElementById('btn-bar-export')?.addEventListener('click', () => {
+    const t = getCurrentTrack();
+    if (t) handleExportTrack(t);
+  });
   document.getElementById('btn-bar-lyrics').onclick = () => toggleDrawer('lyrics');
   document.getElementById('btn-bar-queue').onclick = () => toggleDrawer('queue');
   document.getElementById('btn-bar-expand').onclick = () => setFullscreen(true);
@@ -2035,6 +2041,10 @@ function bindStaticControls() {
     setFullscreen(false);
     navigateTo('equalizer');
   };
+  document.getElementById('fs-export-btn')?.addEventListener('click', () => {
+    const t = getCurrentTrack();
+    if (t) handleExportTrack(t);
+  });
   document.getElementById('btn-tg-channel')?.addEventListener('click', () => {
     window.qwsturs.openExternal('https://t.me/qwstur');
   });
@@ -2185,6 +2195,7 @@ async function handleGlobalClick(e) {
     if (!track) return;
     if (rowBtn.dataset.action === 'like') handleToggleLike(track);
     else if (rowBtn.dataset.action === 'download') handleDownloadTrack(track);
+    else if (rowBtn.dataset.action === 'export-mp3') handleExportTrack(track);
     else if (rowBtn.dataset.action === 'add-to-pl') openTransferModal([track]);
     return;
   }
@@ -2454,6 +2465,25 @@ async function handleGlobalClick(e) {
     state.storageStats = await window.qwsturs.clearAllDownloads();
     await refreshBootstrapData();
     showToast('Загрузки очищены');
+    return;
+  }
+  if (action === 'pick-export-folder') {
+    const folder = await window.qwsturs.pickExportFolder();
+    if (folder) {
+      state.settings.exportFolder = folder;
+      renderCurrentView(false);
+      showToast(`Папка выбрана: ${folder}`);
+    }
+    return;
+  }
+  if (action === 'open-export-folder') {
+    await window.qwsturs.openExportFolder();
+    return;
+  }
+  if (action === 'reset-export-folder') {
+    state.settings = await window.qwsturs.updateSettings({ exportFolder: '' });
+    renderCurrentView(false);
+    showToast('Папка скачивания сброшена');
     return;
   }
   if (action === 'eq-preset') {
@@ -2812,6 +2842,17 @@ async function handleDownloadTrack(track) {
     showToast(`«${track.title}» сохранён в офлайн`);
   } catch (err) {
     showToast(err.message || 'Не удалось скачать трек');
+  }
+}
+
+async function handleExportTrack(track) {
+  showToast(`Сохраняем MP3 и обложку «${track.title}»…`);
+  try {
+    const res = await window.qwsturs.exportTrack(track);
+    const extra = res?.coverName ? ' + обложка' : '';
+    showToast(`Сохранено: ${res?.mp3Name || track.title}${extra}`);
+  } catch (err) {
+    showToast(err.message || 'Не удалось сохранить MP3');
   }
 }
 

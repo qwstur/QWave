@@ -134,6 +134,15 @@ export function renderTrackList(tracks, ctx) {
           <button
             type="button"
             class="row-icon-btn"
+            data-action="export-mp3"
+            data-track-id="${esc(t.id)}"
+            data-list-key="${esc(listKey)}"
+            aria-label="Скачать MP3 и обложку: ${esc(t.title)}"
+            title="Скачать MP3 + обложку в папку"
+          >${icons.exportMp3(15)}</button>
+          <button
+            type="button"
+            class="row-icon-btn"
             data-action="add-to-pl"
             data-track-id="${esc(t.id)}"
             data-list-key="${esc(listKey)}"
@@ -1063,6 +1072,17 @@ export function renderSettingsView(state) {
               aria-pressed="${s.autoDownloadOnLike === m.id ? 'true' : 'false'}"
             >${esc(m.label)}</button>
           `).join('')}
+        </div>
+        <div class="setting-row" style="margin-top:14px;">
+          <div style="min-width:0;">
+            <div class="setting-label">Папка для скачивания треков (MP3 + обложка)</div>
+            <div class="setting-desc" style="word-break:break-all;">${esc(s.exportFolder || state.defaultExportFolder || '~/Music/QWave')}</div>
+          </div>
+          <div class="header-actions" style="flex-shrink:0;">
+            <button type="button" class="btn btn-sm" data-ui="pick-export-folder">Выбрать папку</button>
+            <button type="button" class="btn btn-sm" data-ui="open-export-folder">Открыть</button>
+            ${s.exportFolder ? '<button type="button" class="btn btn-sm" data-ui="reset-export-folder">Сбросить</button>' : ''}
+          </div>
         </div>
       </div>
 

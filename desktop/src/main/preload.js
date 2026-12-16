@@ -54,9 +54,12 @@ contextBridge.exposeInMainWorld('qwsturs', {
   getWaveFeedback: () => ipcRenderer.invoke('wave:getFeedback'),
   recordWaveFeedback: (track, type, listenedMs) => ipcRenderer.invoke('wave:recordFeedback', { track, type, listenedMs }),
 
-  // Likes, Downloads, Cache
+  // Likes, Downloads, Cache, MP3+Cover Export
   toggleLike: (track) => ipcRenderer.invoke('track:toggleLike', track),
   downloadTrack: (track) => ipcRenderer.invoke('download:track', track),
+  exportTrack: (track) => ipcRenderer.invoke('export:track', track),
+  pickExportFolder: () => ipcRenderer.invoke('export:pickFolder'),
+  openExportFolder: () => ipcRenderer.invoke('export:openFolder'),
   downloadPlaylist: (playlistId, tracks) => ipcRenderer.invoke('download:playlist', { playlistId, tracks }),
   cancelPlaylistDownload: () => ipcRenderer.invoke('download:cancelPlaylist'),
   removeDownload: (trackId) => ipcRenderer.invoke('download:remove', trackId),

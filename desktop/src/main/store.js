@@ -73,7 +73,8 @@ const DEFAULT_SETTINGS = {
     bandGainsDb: [0, 0, 0, 0, 0],
     bassBoostStrength: 0
   },
-  localMusicFolders: []
+  localMusicFolders: [],
+  exportFolder: ''
 };
 
 const DEFAULT_SESSION = {
