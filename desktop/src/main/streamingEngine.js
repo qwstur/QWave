@@ -1652,13 +1652,24 @@ class StreamingEngine {
         const dlRes = await chunkEarly;
         if (dlRes.cached) {
           this.markSourceHealthy(candidate.source);
-          if (!earlySettled) {
+          if (!earlySettled && !waitForComplete) {
             earlySettled = true;
             resolveEarly(dlRes.cached);
           }
           const finalRes = await chunkFinish;
-          if (finalRes.cached) return finalRes.cached;
-          throw new Error(finalRes.reason || 'Ошибка дозагрузки трека');
+          if (finalRes.cached) {
+            if (!earlySettled) {
+              earlySettled = true;
+              resolveEarly(finalRes.cached);
+            }
+            return finalRes.cached;
+          }
+          this.markSourceFailed(candidate.source);
+          this.resolvedCache.delete(track.id);
+          this.preResolvedUrls.delete(track.id);
+          if (candidate.source) workingExclude.add(candidate.source);
+          lastError = new Error(finalRes.reason || 'Ошибка дозагрузки трека');
+          continue;
         }
         if (dlRes.tooLarge) {
           const proxied = toProxyStream(candidate);
@@ -1691,7 +1702,7 @@ class StreamingEngine {
       if (this.inFlightDownloads.get(dlKey)?.finishPromise === finishPromise) {
         this.inFlightDownloads.delete(dlKey);
       }
-    });
+    }).catch(() => {});
 
     return waitForComplete ? finishPromise : earlyPromise;
   }
