@@ -674,18 +674,38 @@ function configureLinuxAutostart(enabled, minimized = false) {
   try {
     if (enabled) {
       fs.mkdirSync(autostartDir, { recursive: true });
-      const execCmd = fs.existsSync('/usr/bin/qwave')
-        ? `/usr/bin/qwave${minimized ? ' --minimized' : ''}`
-        : fs.existsSync('/usr/bin/qwsturs-music')
-          ? `/usr/bin/qwsturs-music${minimized ? ' --minimized' : ''}`
-          : `${process.execPath}${minimized ? ' --minimized' : ''}`;
+      const quoteArg = (val) => `"${String(val).replace(/(["\\$`])/g, '\\$1')}"`;
+      const minFlag = minimized ? ' --minimized' : '';
+      let execCmd;
+      let workDir = null;
+      let iconVal = 'qwave';
+
+      if (fs.existsSync('/opt/QWave/qwave')) {
+        execCmd = `/opt/QWave/qwave${minFlag}`;
+        workDir = '/opt/QWave';
+      } else if (fs.existsSync('/usr/bin/qwave')) {
+        execCmd = `/usr/bin/qwave${minFlag}`;
+      } else if (process.env.APPIMAGE && fs.existsSync(process.env.APPIMAGE)) {
+        execCmd = `${quoteArg(process.env.APPIMAGE)}${minFlag}`;
+      } else if (app.isPackaged) {
+        execCmd = `${quoteArg(process.execPath)}${minFlag}`;
+        workDir = path.dirname(process.execPath);
+      } else {
+        const appPath = app.getAppPath();
+        execCmd = `${quoteArg(process.execPath)} ${quoteArg(appPath)}${minFlag}`;
+        workDir = appPath;
+        const devIcon = getAssetPath('icon.png');
+        if (fs.existsSync(devIcon)) iconVal = devIcon;
+      }
+
       const content = [
         '[Desktop Entry]',
         'Type=Application',
         'Name=QWave',
         'Comment=Десктопный музыкальный клиент QWave',
         `Exec=${execCmd}`,
-        'Icon=qwave',
+        ...(workDir ? [`Path=${workDir}`] : []),
+        `Icon=${iconVal}`,
         'Terminal=false',
         'Categories=AudioVideo;Audio;Player;',
         'X-GNOME-Autostart-enabled=true',
@@ -1443,6 +1463,9 @@ app.whenReady().then(async () => {
   createMainWindow();
   createSystemTray();
   registerGlobalMediaShortcuts();
+  if (initialSettings.autostartEnabled) {
+    configureLinuxAutostart(true, !!initialSettings.autostartMinimized);
+  }
 
   // Quietly pre-warm SoundCloud client_id in background so interactive Search never stalls on JS scraping
   setTimeout(() => {
