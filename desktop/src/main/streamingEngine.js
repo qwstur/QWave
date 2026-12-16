@@ -198,6 +198,11 @@ class StreamingEngine {
 
   async _fetchAudioStreamResponse(candidate, extraHeaders = {}, signal = undefined) {
     const hdrs = { 'User-Agent': WEB_UA, ...(candidate.headers || {}), ...(extraHeaders || {}) };
+    const makeTimedSignal = (ms) => {
+      const tSig = AbortSignal.timeout(ms);
+      if (signal && typeof AbortSignal.any === 'function') return AbortSignal.any([signal, tSig]);
+      return tSig;
+    };
     if (candidate.usedProxyUrl) {
       try {
         const pResp = await fetchViaHttpProxy(candidate.audioUrl, candidate.usedProxyUrl, hdrs);
@@ -206,13 +211,13 @@ class StreamingEngine {
     }
     let resp = null;
     try {
-      resp = await appFetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal });
+      resp = await appFetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal: makeTimedSignal(6500) });
     } catch (_) {
       resp = null;
     }
     if (!resp || (!resp.ok && resp.status >= 400)) {
       try {
-        resp = await globalThis.fetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal });
+        resp = await globalThis.fetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal: makeTimedSignal(6500) });
       } catch (_) {
         resp = null;
       }
@@ -252,7 +257,15 @@ class StreamingEngine {
     fs.mkdirSync(dir, { recursive: true });
 
     const finishPromise = (async () => {
-      const firstResp = await this._fetchAudioStreamResponse(candidate);
+      const preferRangeChunked = candidate.source === 'YTDLP' || candidate.source === 'INNERTUBE' || candidate.source === 'PIPED' || candidate.source === 'INVIDIOUS';
+      let firstResp = await this._fetchAudioStreamResponse(
+        candidate,
+        preferRangeChunked ? { Range: 'bytes=0-1048575' } : {}
+      );
+      if (preferRangeChunked && (!firstResp || (!firstResp.ok && firstResp.status !== 206))) {
+        try { firstResp?.body?.cancel?.(); } catch (_) {}
+        firstResp = await this._fetchAudioStreamResponse(candidate);
+      }
       if (!firstResp || (!firstResp.ok && firstResp.status !== 206) || !firstResp.body) {
         const fail = { failed: true, reason: `HTTP ${firstResp?.status || 'network'}` };
         settleEarly(fail);
@@ -1221,7 +1234,12 @@ class StreamingEngine {
     const cleanT = cleanTitle(title);
     const cleanA = cleanArtist(artist);
     if (!cleanT) return Promise.resolve(null);
-    const query = `ytsearch6:${[cleanA, cleanT].filter(Boolean).join(' ')}`;
+    const queryArtist = String(artist || cleanA || '')
+      .replace(/[,&]+/g, ' ')
+      .replace(/\b(?:feat\.?|ft\.?)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const query = `ytsearch6:${[queryArtist || cleanA, cleanT].filter(Boolean).join(' ')}`;
     const args = [
       '-4',
       '--flat-playlist',
@@ -1254,7 +1272,7 @@ class StreamingEngine {
           const ch = lines[i + 2] || '';
           const vTitle = lines[i + 3] || '';
           if (!vid || (durSec > 0 && durSec < 45 && (!durationMs || durationMs >= 55_000))) continue;
-          let sc = scoreCandidate(vTitle, ch, durSec * 1000, title, cleanT, cleanA, durationMs);
+          let sc = scoreCandidate(vTitle, ch, durSec * 1000, title, cleanT, queryArtist || cleanA, durationMs);
           if (/topic/i.test(ch)) sc += 8;
           if (sc > bestScore) {
             bestScore = sc;
@@ -1273,10 +1291,7 @@ class StreamingEngine {
       '--no-warnings',
       '--js-runtimes', 'node',
       '-f', 'bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[protocol^=http]/bestaudio',
-      '--print', 'id',
-      '--print', 'ext',
-      '--print', 'duration',
-      '-g'
+      '--print', '%(id)s\t%(ext)s\t%(duration)s\t%(http_headers)j\t%(url)s'
     ];
     if (proxyUrl) args.push('--proxy', proxyUrl);
     else args.push('--proxy', '');
@@ -1292,12 +1307,18 @@ class StreamingEngine {
     return new Promise((resolve) => {
       execFile('yt-dlp', args, execOpts, (err, stdout) => {
         if (err || !stdout) return resolve(null);
-        const lines = stdout.trim().split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-        const audioUrl = lines.find(l => l.startsWith('https://') || l.startsWith('http://'));
+        const line = stdout.trim().split(/\r?\n/).find(l => l.includes('http'));
+        if (!line) return resolve(null);
+        const parts = line.split('\t');
+        const vid = (parts[0] && !parts[0].startsWith('http')) ? parts[0].trim() : youtubeVideoId;
+        const ext = (parts[1] && !parts[1].startsWith('http')) ? parts[1].trim() : 'm4a';
+        const ytDurSec = Number(parts[2]) || 0;
+        let parsedHeaders = null;
+        if (parts[3] && parts[3].startsWith('{')) {
+          try { parsedHeaders = JSON.parse(parts[3]); } catch (_) {}
+        }
+        const audioUrl = parts.find(p => p.startsWith('https://') || p.startsWith('http://'));
         if (!audioUrl || audioUrl.includes('.m3u8')) return resolve(null);
-        const vid = lines[0] && !lines[0].startsWith('http') ? lines[0] : youtubeVideoId;
-        const ext = lines[1] && !lines[1].startsWith('http') ? lines[1] : 'm4a';
-        const ytDurSec = Number(lines[2]) || 0;
         // Reject <45s YouTube shorts/teasers unless track is known to be short
         if (ytDurSec > 0 && ytDurSec < 45 && (!durationMs || durationMs >= 55_000)) {
           return resolve(null);
@@ -1307,6 +1328,7 @@ class StreamingEngine {
           source: 'YTDLP',
           sourceLabel: 'YouTube Music',
           mimeType: ext === 'webm' ? 'audio/webm' : 'audio/mp4',
+          ...(parsedHeaders ? { headers: parsedHeaders } : {}),
           youtubeVideoId: vid || undefined,
           usedProxyUrl: proxyUrl || null
         });
@@ -1333,7 +1355,10 @@ class StreamingEngine {
 
     let chosenVid = youtubeVideoId || null;
     if (!chosenVid) {
-      chosenVid = await this._findVerifiedYtVideoId(artist, title, durationMs, proxyUrl, 5500, signal);
+      chosenVid = await this.innerTube.findBestVideoId(artist, title, cleanA, cleanT, durationMs).catch(() => null);
+      if (!chosenVid && !signal?.aborted) {
+        chosenVid = await this._findVerifiedYtVideoId(artist, title, durationMs, proxyUrl, 5500, signal);
+      }
       if (!chosenVid && isDirect && settings.youtubeBypassEnabled !== false && !signal?.aborted) {
         try {
           const bpUrl = await youtubeBypassProxy.ensureStarted();
@@ -1528,6 +1553,17 @@ class StreamingEngine {
       if (totalBytes > 0 && totalBytes < 20_000) return false;
       if (totalBytes > 0 && Number(durationMs) >= 65_000 && totalBytes < 1_050_000) return false;
       try { resp.body?.cancel?.(); } catch (_) {}
+      // YouTube PoToken-blocked IOS/ANDROID URLs serve byte 0..1048575 cleanly, then 403 at byte 1048576 (1 minute!)
+      if (totalBytes > 1_100_000 && /googlevideo\.com/i.test(res.audioUrl)) {
+        const probe1mHeaders = {
+          'User-Agent': WEB_UA,
+          ...(res.headers || {}),
+          Range: 'bytes=1048576-1049599'
+        };
+        const resp1m = await this.fetchWithTimeout(res.audioUrl, { headers: probe1mHeaders, redirect: 'follow' }, 2400);
+        try { resp1m.body?.cancel?.(); } catch (_) {}
+        if (!resp1m.ok && resp1m.status !== 206) return false;
+      }
       return true;
     } catch (_) {
       return false;
@@ -1713,12 +1749,28 @@ class StreamingEngine {
     const quality = settings.audioQuality || 'HIGH';
 
     const preferUncensored = settings.preferUncensored !== false;
-    if (!excludeSources.has('YANDEX_DIRECT') && track.yandexId && this.store.getYandexToken() && !this.isSourceCoolingDown('YANDEX_DIRECT')) {
+    if (!excludeSources.has('YANDEX_DIRECT') && this.store.getYandexToken() && !this.isSourceCoolingDown('YANDEX_DIRECT')) {
+      const runYandex = async () => {
+        if (track.yandexId) {
+          return this.resolveYandexDirect(track.yandexId, quality, track.durationMs);
+        }
+        const cleanT = cleanTitle(track.title);
+        const cleanA = cleanArtist(track.artist);
+        const q = `${cleanA} ${cleanT}`.trim();
+        if (!q) return null;
+        const hits = await this.searchYandex(q, 5).catch(() => []);
+        const best = hits
+          .map(h => ({ h, score: scoreCandidate(h.title, h.artist, h.durationMs, track.title, cleanT, cleanA, track.durationMs) }))
+          .sort((a, b) => b.score - a.score)
+          .find(r => r.score >= 52)?.h;
+        if (!best?.yandexId) return null;
+        return this.resolveYandexDirect(best.yandexId, quality, best.durationMs || track.durationMs);
+      };
       racers.push({
         key: 'YANDEX_DIRECT',
         run: () => preferUncensored
-          ? new Promise(r => setTimeout(() => this.resolveYandexDirect(track.yandexId, quality, track.durationMs).then(r).catch(() => r(null)), 350))
-          : this.resolveYandexDirect(track.yandexId, quality, track.durationMs)
+          ? new Promise(r => setTimeout(() => runYandex().then(r).catch(() => r(null)), 500))
+          : runYandex()
       });
     }
     if (!excludeSources.has('HITMO') && !this.isSourceCoolingDown('HITMO')) {
@@ -1776,10 +1828,10 @@ class StreamingEngine {
       if (!excludeSources.has('INVIDIOUS')) racers.push({ key: 'INVIDIOUS', run: () => this.resolveInvidious(track.artist, track.title, track.youtubeVideoId) });
     }
 
-    // Stagger yt-dlp fallback cleanly behind fast InnerTube HTTP API
+    // Stagger yt-dlp fallback only minimally when InnerTube might succeed fast; run at 0ms so YTDLP starts in parallel
     const ytAbort = new AbortController();
     if (!excludeSources.has('YTDLP')) {
-      const ytDelayMs = (this.isSourceCoolingDown('INNERTUBE') || excludeSources.has('INNERTUBE')) ? 0 : 850;
+      const ytDelayMs = 0;
       racers.push({
         key: 'YTDLP',
         run: () => new Promise((resolve) => {
@@ -1806,7 +1858,7 @@ class StreamingEngine {
                 if (String(res.mimeType || '').includes('mpegURL') || res.audioUrl.includes('.m3u8')) {
                   return null;
                 }
-                if (r.key === 'HITMO' || r.key === 'AUDIUS') {
+                if (r.key === 'HITMO' || r.key === 'AUDIUS' || r.key === 'INNERTUBE' || r.key === 'PIPED' || r.key === 'INVIDIOUS') {
                   const ok = await this.verifyStreamPlayable(res, track.durationMs);
                   if (!ok) {
                     this.markSourceFailed(r.key);
@@ -1823,7 +1875,7 @@ class StreamingEngine {
               return null;
             })
         ),
-        12000
+        15000
       );
     } finally {
       ytAbort.abort();
@@ -2240,13 +2292,15 @@ function scoreCandidate(candTitle, candArtist, candDurMs, rawTargetTitle, cleanT
 
   const isKnownArtist = tA && !/неизвестный\s+исполнитель|unknown/i.test(tA);
   if (isKnownArtist) {
-    const trTA = transliterateRu(tA);
-    const trCA = transliterateRu(`${cA} ${cT}`);
-    const artistTokens = trTA.split(/[\s\-_,./()[\]&+]+/).filter(x => x.length >= 2);
+    const stripPunct = (s) => norm(s).replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/g, ' ').trim();
+    const sTA = stripPunct(tA);
+    const sCA = stripPunct(cA);
+    const sCT = stripPunct(cT);
+    const trTA = transliterateRu(sTA);
+    const trCA = transliterateRu(`${sCA} ${sCT}`);
+    const artistTokens = trTA.split(/\s+/).filter(x => x.length >= 2);
     const artistMatched =
-      cA.includes(tA) ||
-      tA.includes(cA) ||
-      cT.includes(tA) ||
+      (sTA && (sCA.includes(sTA) || sTA.includes(sCA) || sCT.includes(sTA))) ||
       (trTA && trCA.includes(trTA)) ||
       (artistTokens.length > 0 && artistTokens.some(tok => trCA.includes(tok)));
     if (artistMatched) score += 30;

@@ -132,6 +132,7 @@ class YtInnerTubeClient {
     this.fetchWithTimeout = fetchWithTimeoutFn;
     this.scoreCandidate = scoreCandidateFn;
     this.verifiedIdCache = new Map(); // normKey -> { videoId, ts }
+    this.inFlightVideoSearch = new Map();
   }
 
   getCachedVideoId(key) {
@@ -222,68 +223,86 @@ class YtInnerTubeClient {
   }
 
   async findBestVideoId(artist, title, cleanA, cleanT, durationMs) {
-    const cacheKey = `${cleanA.toLowerCase()}|${cleanT.toLowerCase()}|${Math.round((Number(durationMs) || 0) / 5000)}`;
+    const queryArtist = String(artist || cleanA || '')
+      .replace(/[,&]+/g, ' ')
+      .replace(/\b(?:feat\.?|ft\.?)\b/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const effArtist = queryArtist || cleanA;
+    const cacheKey = `${effArtist.toLowerCase()}|${cleanT.toLowerCase()}|${Math.round((Number(durationMs) || 0) / 5000)}`;
     const cached = this.getCachedVideoId(cacheKey);
     if (cached) return cached;
+    if (this.inFlightVideoSearch.has(cacheKey)) {
+      return this.inFlightVideoSearch.get(cacheKey);
+    }
 
-    const query = [cleanA, cleanT].filter(Boolean).join(' ').trim();
+    const query = [effArtist, cleanT].filter(Boolean).join(' ').trim();
     if (!query) return null;
 
-    const musicSearch = this.fetchWithTimeout('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
-      method: 'POST',
-      headers: {
-        'User-Agent': WEB_UA,
-        Origin: 'https://music.youtube.com',
-        Referer: 'https://music.youtube.com/',
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        query,
-        params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
-        context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
-      })
-    }, 2400)
-      .then(r => (r.ok ? r.json() : null))
-      .then(j => {
-        const list = [];
-        if (j) collectMusicItems(j, list, 8);
-        return list;
-      })
-      .catch(() => []);
+    const searchWork = (async () => {
+      const musicSearch = this.fetchWithTimeout('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'User-Agent': WEB_UA,
+          Origin: 'https://music.youtube.com',
+          Referer: 'https://music.youtube.com/',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          query,
+          params: 'EgWKAQIIAWoMEAMQBBAJEAoQBRAV',
+          context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
+        })
+      }, 2400)
+        .then(r => (r.ok ? r.json() : null))
+        .then(j => {
+          const list = [];
+          if (j) collectMusicItems(j, list, 8);
+          return list;
+        })
+        .catch(() => []);
 
-    const webSearch = this.fetchWithTimeout('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
-      method: 'POST',
-      headers: { 'User-Agent': WEB_UA, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query,
-        context: { client: { clientName: 'WEB', clientVersion: '2.20250310.01.00', hl: 'ru', gl: 'RU' } }
-      })
-    }, 2400)
-      .then(r => (r.ok ? r.json() : null))
-      .then(j => {
-        const list = [];
-        if (j) collectVideoItems(j, list, 8);
-        return list;
-      })
-      .catch(() => []);
+      const webSearch = this.fetchWithTimeout('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        headers: { 'User-Agent': WEB_UA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query,
+          context: { client: { clientName: 'WEB', clientVersion: '2.20250310.01.00', hl: 'ru', gl: 'RU' } }
+        })
+      }, 2400)
+        .then(r => (r.ok ? r.json() : null))
+        .then(j => {
+          const list = [];
+          if (j) collectVideoItems(j, list, 8);
+          return list;
+        })
+        .catch(() => []);
 
-    const [mHits, wHits] = await Promise.all([musicSearch, webSearch]);
-    const all = [...mHits, ...wHits];
-    let bestVid = null;
-    let bestScore = 0;
-    for (const c of all) {
-      if (c.durationMs > 0 && c.durationMs < 45_000 && (!durationMs || durationMs >= 55_000)) continue;
-      const sc = this.scoreCandidate(c.title, c.artist, c.durationMs, title, cleanT, cleanA, durationMs);
-      if (sc > bestScore) {
-        bestScore = sc;
-        bestVid = c.videoId;
+      const [mHits, wHits] = await Promise.all([musicSearch, webSearch]);
+      const all = [...mHits, ...wHits];
+      let bestVid = null;
+      let bestScore = 0;
+      for (const c of all) {
+        if (c.durationMs > 0 && c.durationMs < 45_000 && (!durationMs || durationMs >= 55_000)) continue;
+        const sc = this.scoreCandidate(c.title, c.artist, c.durationMs, title, cleanT, effArtist, durationMs);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestVid = c.videoId;
+        }
       }
+      if (bestScore >= 40 && bestVid) {
+        this.setCachedVideoId(cacheKey, bestVid);
+        return bestVid;
+      }
+      return null;
+    })();
+
+    this.inFlightVideoSearch.set(cacheKey, searchWork);
+    try {
+      return await searchWork;
+    } finally {
+      this.inFlightVideoSearch.delete(cacheKey);
     }
-    if (bestScore >= 40 && bestVid) {
-      this.setCachedVideoId(cacheKey, bestVid);
-      return bestVid;
-    }
-    return null;
   }
 
   async resolvePlayerStream(videoId, durationMs = 0) {
