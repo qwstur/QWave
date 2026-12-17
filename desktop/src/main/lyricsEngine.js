@@ -260,7 +260,10 @@ class LyricsEngine {
         ['-4', '--flat-playlist', '--no-warnings', '--print', 'id', '--print', 'channel', '--print', 'title', `ytsearch5:${clean}`],
         {
           timeout: 5000,
-          env: { ...process.env, PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' }
+          env: {
+            ...process.env,
+            PATH: `${process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'}${process.platform === 'darwin' ? ':/opt/homebrew/bin:/usr/local/bin' : ''}`
+          }
         },
         (err, stdout) => {
           if (!err && stdout) {

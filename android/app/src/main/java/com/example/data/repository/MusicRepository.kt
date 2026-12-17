@@ -141,6 +141,20 @@ class MusicRepository(
         File(context.cacheDir, "stream_tracks_cache").apply { mkdirs() }
     }
 
+    private val homeMixResolver: HomeMixResolver by lazy {
+        HomeMixResolver(dao, tokenStore, settingsStore, httpClient, yandexClient, innerTubeClient, multiSourceClient)
+    }
+
+    private val waveTasteEngine: WaveTasteEngine by lazy {
+        WaveTasteEngine(httpClient, innerTubeClient)
+    }
+
+    private val forcedUncensoredTrackIds = ConcurrentHashMap.newKeySet<String>()
+
+    init {
+        MultiSourceAudioClient.setHlsCacheDir(streamTracksCacheDir)
+    }
+
     private val streamDownloadClient: OkHttpClient by lazy {
         httpClient.newBuilder()
             .connectTimeout(3, TimeUnit.SECONDS)
@@ -259,8 +273,9 @@ class MusicRepository(
      * Synchronous 0ms check for an already-valid local file (permanent offline OR complete stream cache).
      */
     fun getInstantLocalStreamIfReady(track: Track): ResolvedStream? {
+        val forcedUncensored = track.id in forcedUncensoredTrackIds
         val path = track.localFilePath
-        if (!path.isNullOrBlank()) {
+        if (!forcedUncensored && !path.isNullOrBlank()) {
             val file = File(path)
             if (file.exists() && file.length() > 4096L && isPathInsideTracksDir(file)) {
                 return ResolvedStream(
@@ -271,7 +286,11 @@ class MusicRepository(
                 )
             }
         }
-        return findCompleteCachedAudioStream(track)
+        val cached = findCompleteCachedAudioStream(track)
+        if (forcedUncensored && cached?.source == StreamSource.YANDEX_DIRECT) {
+            return null
+        }
+        return cached
     }
 
     /**
@@ -476,12 +495,16 @@ class MusicRepository(
         val partFile = File(streamTracksCacheDir, "${hash}__${stream.source.name}_${System.currentTimeMillis()}.part")
         val targetFile = File(streamTracksCacheDir, "${hash}__${stream.source.name}.$ext")
 
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(stream.audioUrl)
             .header("User-Agent", stream.audioUserAgent ?: MultiSourceAudioClient.WEB_USER_AGENT)
             .header("Accept", "*/*")
-            .get()
-            .build()
+        multiSourceClient.getHeadersForUrl(stream.audioUrl).forEach { (k, v) ->
+            if (!k.equals("User-Agent", ignoreCase = true)) {
+                requestBuilder.header(k, v)
+            }
+        }
+        val request = requestBuilder.get().build()
 
         return try {
             streamDownloadClient.newCall(request).execute().use { response ->
@@ -572,13 +595,22 @@ class MusicRepository(
         excludedSources: Set<StreamSource> = emptySet(),
         forceRefresh: Boolean = false
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
-        findLocalDownloadedStream(track)?.let { return@withContext Result.success(it) }
+        val effectiveExcluded = if (track.id in forcedUncensoredTrackIds) {
+            excludedSources + StreamSource.YANDEX_DIRECT
+        } else {
+            excludedSources
+        }
+        val bypassLocal = forceRefresh || StreamSource.YANDEX_DIRECT in effectiveExcluded
+
+        if (!bypassLocal) {
+            findLocalDownloadedStream(track)?.let { return@withContext Result.success(it) }
+        }
 
         if (forceRefresh) {
             invalidateCachedStream(track.id)
         } else {
             findCompleteCachedAudioStream(track)?.let { cachedLocal ->
-                if (cachedLocal.source !in excludedSources) {
+                if (cachedLocal.source !in effectiveExcluded) {
                     return@withContext Result.success(cachedLocal)
                 }
             }
@@ -653,7 +685,7 @@ class MusicRepository(
 
         backgroundIoScope.launch {
             try {
-                val workingExcluded = excludedSources.toMutableSet()
+                val workingExcluded = effectiveExcluded.toMutableSet()
                 var lastFailure: Throwable? = null
                 var directFallbackForLargeMix: ResolvedStream? = null
                 val deadlineMs = System.currentTimeMillis() + 9_500L
@@ -692,12 +724,16 @@ class MusicRepository(
                         else -> "audio/mp4"
                     }
 
-                    val req = Request.Builder()
+                    val reqBuilder = Request.Builder()
                         .url(candidate.audioUrl)
                         .header("User-Agent", candidate.audioUserAgent ?: MultiSourceAudioClient.WEB_USER_AGENT)
                         .header("Accept", "*/*")
-                        .get()
-                        .build()
+                    multiSourceClient.getHeadersForUrl(candidate.audioUrl).forEach { (k, v) ->
+                        if (!k.equals("User-Agent", ignoreCase = true)) {
+                            reqBuilder.header(k, v)
+                        }
+                    }
+                    val req = reqBuilder.get().build()
 
                     var shouldTryNextCandidate = false
                     try {
@@ -1696,9 +1732,17 @@ class MusicRepository(
         excludedSources: Set<StreamSource> = emptySet(),
         progressiveOnly: Boolean = false
     ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
-        // 1. TRUE 0ms OFFLINE FAST-PATH: if downloaded on disk, return IMMEDIATELY with ZERO network calls!
-        findLocalDownloadedStream(track)?.let { localStream ->
-            return@withContext Result.success(localStream)
+        val effectiveExcluded = if (track.id in forcedUncensoredTrackIds) {
+            excludedSources + StreamSource.YANDEX_DIRECT
+        } else {
+            excludedSources
+        }
+
+        // 1. TRUE 0ms OFFLINE FAST-PATH: skip when Yandex is excluded / forced 18+ uncensored!
+        if (StreamSource.YANDEX_DIRECT !in effectiveExcluded) {
+            findLocalDownloadedStream(track)?.let { localStream ->
+                return@withContext Result.success(localStream)
+            }
         }
 
         val latest = dao.getTrackById(track.id)?.toDomain() ?: track
@@ -1731,7 +1775,7 @@ class MusicRepository(
         val now = System.currentTimeMillis()
         val cached = synchronized(streamCache) { streamCache.get(latest.id) }
         if (cached != null &&
-            cached.stream.source !in excludedSources &&
+            cached.stream.source !in effectiveExcluded &&
             (!progressiveOnly || !cached.stream.audioUrl.contains(".m3u8", ignoreCase = true)) &&
             cached.quality == currentSettings.audioQuality &&
             now - cached.cachedAtMs < STREAM_CACHE_TTL_MS
@@ -1741,7 +1785,7 @@ class MusicRepository(
 
         val preResolved = multiSourceClient.getPreResolvedStream(latest.id)
         if (preResolved != null &&
-            preResolved.source !in excludedSources &&
+            preResolved.source !in effectiveExcluded &&
             (!progressiveOnly || !preResolved.audioUrl.contains(".m3u8", ignoreCase = true))
         ) {
             synchronized(streamCache) {
@@ -1790,10 +1834,10 @@ class MusicRepository(
                 // 0. Yandex Direct stream (in parallel — NEVER blocks other sources if unavailable!)
                 if (!token.isNullOrBlank() &&
                     !latest.yandexId.isNullOrBlank() &&
-                    StreamSource.YANDEX_DIRECT !in excludedSources
+                    StreamSource.YANDEX_DIRECT !in effectiveExcluded
                 ) {
                     add(raceScope.launch {
-                        if (currentSettings.preferUncensored) delay(350L)
+                        if (currentSettings.preferUncensored) delay(1_400L)
                         withTimeoutOrNull(2_800L) {
                             when (val yandexOutcome = yandexClient.resolveDirectStreamDetailed(
                                 token = token,
@@ -1825,11 +1869,11 @@ class MusicRepository(
                 }
 
                 // A. Hitmo MP3 (works fast in Russia & globally without VPN, uncensored catalog)
-                if (StreamSource.HITMO !in excludedSources) {
+                if (StreamSource.HITMO !in effectiveExcluded) {
                     add(raceScope.launch {
                         if (isSourceOnCooldown(StreamSource.HITMO)) delay(350L)
                         withTimeoutOrNull(2_900L) {
-                            when (val res = multiSourceClient.resolveHitmoStream(latest.artist, latest.title, latest.durationMs)) {
+                            when (val res = multiSourceClient.resolveHitmoStream(latest.artist, latest.title, latest.durationMs, preferUncensored = currentSettings.preferUncensored)) {
                                 is MultiSourceStreamOutcome.Success -> submitSuccess(res.stream)
                                 is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(res.httpCode, res.reason)
                                 MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.HITMO)
@@ -1839,7 +1883,7 @@ class MusicRepository(
                 }
 
                 // B. JioSaavn Direct AAC/MP4
-                if (StreamSource.SAAVN !in excludedSources) {
+                if (StreamSource.SAAVN !in effectiveExcluded) {
                     add(raceScope.launch {
                         if (isSourceOnCooldown(StreamSource.SAAVN)) delay(450L)
                         withTimeoutOrNull(3_800L) {
@@ -1853,7 +1897,7 @@ class MusicRepository(
                 }
 
                 // C. YouTube Music / InnerTube + Invidious fallback
-                if (StreamSource.INNERTUBE !in excludedSources || StreamSource.INVIDIOUS !in excludedSources) {
+                if (StreamSource.INNERTUBE !in effectiveExcluded || StreamSource.INVIDIOUS !in effectiveExcluded) {
                     add(raceScope.launch {
                         if (isSourceOnCooldown(StreamSource.INNERTUBE)) delay(450L)
                         withTimeoutOrNull(4_200L) {
@@ -1870,11 +1914,12 @@ class MusicRepository(
                                         dao.updateTrackYoutubeVideoId(latest.id, videoId)
                                     }
                                 }
-                                if (StreamSource.INNERTUBE !in excludedSources) {
+                                if (StreamSource.INNERTUBE !in effectiveExcluded) {
                                     when (val ytOutcome = innerTubeClient.resolvePlayableStreamDetailed(
                                         videoId = videoId,
                                         quality = currentSettings.audioQuality,
-                                        includeVideoCanvas = false
+                                        includeVideoCanvas = false,
+                                        targetDurationMs = latest.durationMs
                                     )) {
                                         is InnerTubeClient.InnerTubeResolveOutcome.Success -> {
                                             submitSuccess(ytOutcome.stream)
@@ -1888,8 +1933,8 @@ class MusicRepository(
                                         }
                                     }
                                 }
-                                if (StreamSource.INVIDIOUS !in excludedSources) {
-                                    when (val invOutcome = multiSourceClient.resolveInvidiousStream(videoId, currentSettings.audioQuality)) {
+                                if (StreamSource.INVIDIOUS !in effectiveExcluded) {
+                                    when (val invOutcome = multiSourceClient.resolveInvidiousStream(videoId, currentSettings.audioQuality, targetDurationMs = latest.durationMs)) {
                                         is MultiSourceStreamOutcome.Success -> submitSuccess(invOutcome.stream)
                                         is MultiSourceStreamOutcome.GeoBlocked -> noteGeoBlock(invOutcome.httpCode, invOutcome.reason)
                                         MultiSourceStreamOutcome.NotFound -> recordSourceFailure(StreamSource.INVIDIOUS)
@@ -1903,7 +1948,7 @@ class MusicRepository(
                 }
 
                 // D. Piped Multi-Instance Parallel Relay
-                if (StreamSource.PIPED !in excludedSources) {
+                if (StreamSource.PIPED !in effectiveExcluded) {
                     add(raceScope.launch {
                         if (isSourceOnCooldown(StreamSource.PIPED)) delay(450L)
                         withTimeoutOrNull(3_800L) {
@@ -1923,14 +1968,14 @@ class MusicRepository(
                 }
 
                 // E. SoundCloud (direct ID or cross-service match)
-                if (StreamSource.SOUNDCLOUD !in excludedSources) {
+                if (StreamSource.SOUNDCLOUD !in effectiveExcluded) {
                     add(raceScope.launch {
                         if (isSourceOnCooldown(StreamSource.SOUNDCLOUD)) delay(450L)
                         withTimeoutOrNull(3_800L) {
                             val scOutcome = if (latest.source == "SOUNDCLOUD" || latest.id.startsWith("sc_")) {
-                                multiSourceClient.resolveSoundCloudById(latest.id.removePrefix("sc_"), progressiveOnly)
+                                multiSourceClient.resolveSoundCloudById(latest.id.removePrefix("sc_"), progressiveOnly, preferUncensored = currentSettings.preferUncensored)
                             } else {
-                                multiSourceClient.resolveSoundCloudStream(latest.artist, latest.title, latest.durationMs, progressiveOnly)
+                                multiSourceClient.resolveSoundCloudStream(latest.artist, latest.title, latest.durationMs, progressiveOnly, preferUncensored = currentSettings.preferUncensored)
                             }
                             when (scOutcome) {
                                 is MultiSourceStreamOutcome.Success -> submitSuccess(scOutcome.stream)
@@ -1942,7 +1987,7 @@ class MusicRepository(
                 }
 
                 // F. Audius Open Music Network
-                if (StreamSource.AUDIUS !in excludedSources) {
+                if (StreamSource.AUDIUS !in effectiveExcluded) {
                     add(raceScope.launch {
                         if (isSourceOnCooldown(StreamSource.AUDIUS)) delay(450L)
                         withTimeoutOrNull(3_600L) {
@@ -2315,291 +2360,61 @@ class MusicRepository(
     fun buildWaveQueueProgressive(
         tuning: WaveTuning,
         excludeTrackIds: Set<String> = emptySet(),
-        rotorSeedTrackId: String? = null
+        rotorSeedTrackId: String? = null,
+        recentArtists: List<String> = emptyList(),
+        language: WaveLanguage = WaveLanguage.ALL,
+        novelty: WaveNovelty? = null
     ): Flow<Result<WaveBatch>> = channelFlow {
         val currentSettings = settingsStore.settingsFlow.first()
-        if (currentSettings.offlineModeOnly) {
-            val allOffline = dao.getDownloadedTracks().map { it.toDomain() }
-            val freshOffline = allOffline.filter { it.id !in excludeTrackIds }.ifEmpty { allOffline }.shuffled()
-            if (freshOffline.isNotEmpty()) {
-                send(Result.success(WaveBatch(freshOffline, isInitial = true)))
-            } else {
-                send(Result.failure(IllegalStateException("В офлайн-режиме нет скачанных треков для «Моей волны»")))
-            }
-            return@channelFlow
-        }
-
-        val likedRaw = dao.observeLikedTracks().first().map { it.toDomain() }
-        val recentRaw = dao.observeRecentTracks().first().map { it.toDomain() }
-        val liked = likedRaw.filter {
-            (!currentSettings.blockMadkidEnabled || !isBlockedMadkidTrack(it)) &&
-                (!currentSettings.blockPhonkEnabled || !isBlockedPhonkTrack(it))
-        }
-        val recent = recentRaw.filter {
-            (!currentSettings.blockMadkidEnabled || !isBlockedMadkidTrack(it)) &&
-                (!currentSettings.blockPhonkEnabled || !isBlockedPhonkTrack(it))
-        }
-
-        if (tuning.character == WaveCharacter.FAVORITE &&
-            liked.size >= 4 &&
-            tuning.mood == null &&
-            tuning.activity == null &&
-            excludeTrackIds.isEmpty()
-        ) {
-            send(Result.success(WaveBatch(interleaveWaveTracks(liked.shuffled()), isInitial = true)))
-            return@channelFlow
-        }
-
-        val seedArtists = (liked + recent)
-            .map { InnerTubeClient.cleanArtistName(it.artist) }
-            .filter { it.length >= 2 && !it.equals("Неизвестный исполнитель", ignoreCase = true) }
-            .groupingBy { it.lowercase() }
-            .eachCount()
-            .entries
-            .sortedByDescending { it.value }
-            .take(5)
-            .map { it.key }
-        val seedArtist = seedArtists.shuffled().firstOrNull()
-        val query = buildString {
-            if (tuning.activity != null) {
-                append(tuning.activity.searchHint)
-            } else if (tuning.mood != null) {
-                append(tuning.mood.searchHint)
-            } else if (tuning.character != null) {
-                append(tuning.character.searchHint)
-            } else if (seedArtist != null) {
-                append("$seedArtist mix")
-            } else {
-                append("top hits electronic indie pop rock")
-            }
-            if (tuning.mood != null && tuning.activity != null) {
-                append(" ")
-                append(tuning.mood.searchHint.substringBefore(" "))
-            }
-            if (tuning.character == WaveCharacter.FAVORITE && seedArtist != null) {
-                append(" ")
-                append(seedArtist)
-            }
-        }.trim()
-
-        val secondarySeed = seedArtists.filterNot { it == seedArtist }.shuffled().firstOrNull()
-        val token = tokenStore.getYandexToken()
+        val liked = dao.observeLikedTracks().first().map { it.toDomain() }
+        val recent = dao.observeRecentTracks().first().map { it.toDomain() }
+        val offline = if (currentSettings.offlineModeOnly) {
+            dao.getDownloadedTracks().map { it.toDomain() }
+        } else emptyList()
         val skipCooldowns = settingsStore.getWaveFeedbackCooldowns()
-        val blockMadkid = currentSettings.blockMadkidEnabled
-        val blockPhonk = currentSettings.blockPhonkEnabled
-        val airfryerMode = currentSettings.airfryerModeEnabled
+        val config = WaveTasteConfig(
+            tuning = tuning,
+            language = language,
+            novelty = novelty,
+            blockMadkid = currentSettings.blockMadkidEnabled,
+            blockPhonk = currentSettings.blockPhonkEnabled,
+            airfryerMode = currentSettings.airfryerModeEnabled
+        )
 
-        val knownKeys = (liked + recent)
-            .map { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-            .toSet()
-        val likedIdSet = liked.map { it.id }.toSet()
-        val likedKeySet = liked
-            .map { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-            .toSet()
-
-        fun isLikedTrack(t: Track): Boolean =
-            t.id in likedIdSet ||
-                "${t.artist.lowercase().trim()}|${t.title.lowercase().trim()}" in likedKeySet ||
-                t.isLiked
-
-        fun isOnSkipCooldown(t: Track): Boolean {
-            val k = "${t.artist.lowercase().trim()}|${t.title.lowercase().trim()}"
-            return (skipCooldowns[k] ?: 0L) > System.currentTimeMillis()
-        }
-
-        fun isAllowedWaveCandidate(t: Track): Boolean =
-            t.id !in excludeTrackIds &&
-                (!tuning.excludeLiked || !isLikedTrack(t)) &&
-                (!blockMadkid || !isBlockedMadkidTrack(t)) &&
-                (!blockPhonk || !isBlockedPhonkTrack(t)) &&
-                !isOnSkipCooldown(t) &&
-                !isLongMixOrPodcast(t) &&
-                (t.durationMs <= 0L || t.durationMs >= 45_000L)
-
-        val genreCounts = mutableMapOf<String, Int>()
-        (liked + recent).forEach { t ->
-            extractGenreTags(t).forEach { g ->
-                if (!(blockPhonk && g == "phonk")) genreCounts[g] = (genreCounts[g] ?: 0) + 1
-            }
-        }
-        val topGenreHint = genreCounts.entries.sortedByDescending { it.value }.map { it.key }.shuffled().firstOrNull()
-
-        fun rankAndBuildWaveTracks(
-            rotorTracks: List<Track>,
-            otherTracks: List<Track>,
-            allowFallbackToKnown: Boolean
-        ): List<Track> {
-            val discovered = (rotorTracks + otherTracks)
-                .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-
-            val fullDiscovered = discovered
-                .filter {
-                    (it.durationMs <= 0L || it.durationMs >= 45_000L) &&
-                        !isLongMixOrPodcast(it) &&
-                        (!blockMadkid || !isBlockedMadkidTrack(it)) &&
-                        (!blockPhonk || !isBlockedPhonkTrack(it)) &&
-                        !isOnSkipCooldown(it)
-                }
-                .sortedByDescending { cand ->
-                    var score = Math.random() * 4.5
-                    val cTags = extractGenreTags(cand)
-                    cTags.forEach { g -> score += (genreCounts[g] ?: 0) * 1.1 }
-                    if (topGenreHint != null && topGenreHint in cTags) score += 2.0
-                    if (airfryerMode) {
-                        val hay = "${cand.title} ${cand.artist}"
-                        if (!blockPhonk && AIRFRYER_BOOST_REGEX.containsMatchIn(hay)) score += 5.0
-                        else if (Regex("\\b(remix|bass|house|dnb|dance|electronic|аэрогриль)\\b", RegexOption.IGNORE_CASE).containsMatchIn(hay)) score += 5.0
-                    }
-                    score
-                }
-                .let { list ->
-                    val perArtist = mutableMapOf<String, Int>()
-                    list.filter { t ->
-                        val art = t.artist.split(",", "&", "feat.", "ft.").firstOrNull()?.trim()?.lowercase().orEmpty()
-                        val cnt = perArtist[art] ?: 0
-                        if (art.isNotBlank() && cnt >= 2) false
-                        else {
-                            if (art.isNotBlank()) perArtist[art] = cnt + 1
-                            true
-                        }
-                    }
-                }
-
-            val rotorAccepted = rotorTracks.filter { isAllowedWaveCandidate(it) }
-            val combined = when (tuning.character) {
-                WaveCharacter.FAVORITE -> if (tuning.excludeLiked) {
-                    (rotorAccepted + fullDiscovered)
-                } else {
-                    (liked.shuffled().take(8) + rotorAccepted + fullDiscovered)
-                }
-                WaveCharacter.DISCOVER -> {
-                    val unseen = fullDiscovered.filter {
-                        "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" !in knownKeys
-                    }
-                    if (unseen.isNotEmpty()) (rotorAccepted + unseen) else (rotorAccepted + fullDiscovered)
-                }
-                WaveCharacter.SHAKE_UP -> (rotorAccepted + fullDiscovered.shuffled() + recent.shuffled().take(4))
-                else -> {
-                    val favoriteSparks = if (excludeTrackIds.isEmpty() && !tuning.excludeLiked) liked.shuffled().take(3) else emptyList()
-                    (rotorAccepted + fullDiscovered + favoriteSparks)
-                }
-            }
-                .distinctBy { it.id }
-                .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-
-            val filtered = combined.filter { isAllowedWaveCandidate(it) }
-            val pool = when {
-                filtered.isNotEmpty() -> filtered
-                !allowFallbackToKnown -> emptyList()
-                combined.isNotEmpty() && !tuning.excludeLiked -> combined.filter {
-                    (!blockMadkid || !isBlockedMadkidTrack(it)) && (!blockPhonk || !isBlockedPhonkTrack(it))
-                }
-                !tuning.excludeLiked && (liked.isNotEmpty() || recent.isNotEmpty()) -> (liked + recent).filter {
-                    (!blockMadkid || !isBlockedMadkidTrack(it)) && (!blockPhonk || !isBlockedPhonkTrack(it))
-                }.distinctBy { it.id }.shuffled()
-                else -> recent.filterNot {
-                    isLikedTrack(it) || (blockMadkid && isBlockedMadkidTrack(it)) || (blockPhonk && isBlockedPhonkTrack(it))
-                }.distinctBy { it.id }.shuffled()
-            }
-            return if (pool.isNotEmpty()) interleaveWaveTracks(pool).take(28) else emptyList()
-        }
-
-        val ytQuery = if (secondarySeed != null && tuning.activity == null && tuning.mood == null) {
-            "$secondarySeed $query"
-        } else {
-            query
-        }
-
-        val buckets = ConcurrentHashMap<Int, List<Track>>()
-        val remainingTasks = AtomicInteger(0)
-        val initialEmitted = AtomicBoolean(false)
-        val emittedIds = ConcurrentHashMap.newKeySet<String>()
-        val emitMutex = kotlinx.coroutines.sync.Mutex()
-
-        suspend fun tryEmitWaveProgress(forceInitial: Boolean = false, isFinal: Boolean = false) {
-            emitMutex.lock()
-            try {
-                val rotorList = buckets[0].orEmpty()
-                val othersList = listOfNotNull(
-                    buckets[1], buckets[2], buckets[3], buckets[4], buckets[5], buckets[6], buckets[7]
-                ).flatten()
-
-                if (!initialEmitted.get()) {
-                    val candidateBatch = rankAndBuildWaveTracks(
-                        rotorTracks = rotorList,
-                        otherTracks = othersList,
-                        allowFallbackToKnown = isFinal
-                    )
-                    val fastThresholdMet = candidateBatch.size >= 6 && (rotorList.isNotEmpty() || othersList.isNotEmpty())
-                    val canEmitEarly = fastThresholdMet || (forceInitial && candidateBatch.isNotEmpty())
-                    if (canEmitEarly || isFinal) {
-                        initialEmitted.set(true)
-                        if (candidateBatch.isNotEmpty()) {
-                            candidateBatch.forEach { emittedIds.add(it.id) }
-                            send(Result.success(WaveBatch(candidateBatch, isInitial = true)))
-                        } else if (isFinal) {
-                            send(Result.failure(IllegalStateException("Не удалось запустить «Мою волну». Проверьте подключение к сети.")))
-                        }
-                    }
-                } else if (isFinal) {
-                    val fullBatch = rankAndBuildWaveTracks(
-                        rotorTracks = rotorList,
-                        otherTracks = othersList,
-                        allowFallbackToKnown = false
-                    )
-                    val extra = fullBatch.filter { it.id !in emittedIds }
-                    if (extra.isNotEmpty()) {
-                        extra.forEach { emittedIds.add(it.id) }
-                        send(Result.success(WaveBatch(extra, isInitial = false)))
-                    }
-                }
-            } finally {
-                emitMutex.unlock()
-            }
-        }
-
-        val sourceJobsSpec = buildList<Pair<Int, suspend () -> List<Track>>> {
+        // Yandex Rotor is OFF by default; only fetch it when explicitly enabled by the user in Settings
+        val optionalRotorDeferred = if (currentSettings.useYandexRotor && !currentSettings.offlineModeOnly) {
+            val token = tokenStore.getYandexToken()
             if (!token.isNullOrBlank()) {
-                add(0 to { yandexClient.createRotorSession(token, tuning, seedTrackId = rotorSeedTrackId).getOrNull()?.tracks.orEmpty() })
-            }
-            add(1 to { yandexClient.searchTracks(token, query).getOrDefault(emptyList()) })
-            add(2 to { multiSourceClient.searchHitmoTracks(query, limit = 10) })
-            add(3 to { innerTubeClient.searchMusicTracks(ytQuery, limit = 16).getOrDefault(emptyList()) })
-            add(4 to { multiSourceClient.searchSaavnTracks(query, limit = 6) })
-            add(5 to { multiSourceClient.searchSoundCloudTracks(query, limit = 10) })
-            add(6 to { multiSourceClient.searchAudiusTracks(query, limit = 6) })
-            if (tuning.character == WaveCharacter.POPULAR || (liked.isEmpty() && recent.isEmpty())) {
-                add(7 to { yandexClient.fetchChartTracks(token).getOrDefault(emptyList()) })
-            }
-        }
-
-        remainingTasks.set(sourceJobsSpec.size)
-
-        coroutineScope {
-            val graceTimer = launch {
-                delay(1_000L)
-                if (!initialEmitted.get()) {
-                    tryEmitWaveProgress(forceInitial = true, isFinal = false)
-                }
-            }
-            sourceJobsSpec.forEach { (bucketIdx, fetcher) ->
-                launch(Dispatchers.IO) {
-                    val tracks = withTimeoutOrNull(3_000L) {
-                        runCatching { fetcher() }.getOrDefault(emptyList())
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(2_600L) {
+                        yandexClient.createRotorSession(token, tuning, seedTrackId = rotorSeedTrackId).getOrNull()?.tracks.orEmpty()
                     }.orEmpty()
-                    if (tracks.isNotEmpty()) {
-                        buckets[bucketIdx] = tracks
-                    }
-                    val left = remainingTasks.decrementAndGet()
-                    if (left <= 0) {
-                        graceTimer.cancel()
-                        tryEmitWaveProgress(forceInitial = true, isFinal = true)
-                    } else if (tracks.isNotEmpty() && !initialEmitted.get()) {
-                        tryEmitWaveProgress(forceInitial = false, isFinal = false)
-                    }
+                }
+            } else null
+        } else null
+
+        val extraSeedFromRotor = optionalRotorDeferred?.await().orEmpty()
+        val mergedSeeds = (extraSeedFromRotor + liked + recent).distinctBy { it.id }
+
+        waveTasteEngine.generateWaveProgressive(
+            seedTracks = mergedSeeds,
+            fallbackTracks = (extraSeedFromRotor + recent).distinctBy { it.id },
+            likedTracks = liked,
+            offlineTracks = offline,
+            recentArtists = recentArtists,
+            skipCooldowns = skipCooldowns,
+            config = config,
+            excludeIds = excludeTrackIds,
+            offlineOnly = currentSettings.offlineModeOnly,
+            targetSize = 22,
+            fetchOnlineFn = { q ->
+                coroutineScope {
+                    val yt = async { innerTubeClient.searchMusicTracks(q, limit = 14).getOrDefault(emptyList()) }
+                    val multi = async { multiSourceClient.searchAcrossServices(q, limitPerService = 6, includePiped = false) }
+                    (yt.await() + multi.await()).distinctBy { it.id }
                 }
             }
-        }
+        ).collect { send(it) }
     }
 
     /**
@@ -2608,15 +2423,18 @@ class MusicRepository(
     suspend fun buildWaveQueue(
         tuning: WaveTuning,
         excludeTrackIds: Set<String> = emptySet(),
-        rotorSeedTrackId: String? = null
+        rotorSeedTrackId: String? = null,
+        recentArtists: List<String> = emptyList(),
+        language: WaveLanguage = WaveLanguage.ALL,
+        novelty: WaveNovelty? = null
     ): Result<List<Track>> = withContext(Dispatchers.IO) {
         val merged = mutableListOf<Track>()
         var lastError: Throwable? = null
-        buildWaveQueueProgressive(tuning, excludeTrackIds, rotorSeedTrackId).collect { res ->
+        buildWaveQueueProgressive(tuning, excludeTrackIds, rotorSeedTrackId, recentArtists, language, novelty).collect { res ->
             res.onSuccess { batch -> merged.addAll(batch.tracks) }
                 .onFailure { err -> lastError = err }
         }
-        val distinct = merged.distinctBy { it.id }
+        val distinct = WaveTasteEngine.interleaveWithoutArtistClumping(merged.distinctBy { it.id })
         if (distinct.isNotEmpty()) {
             Result.success(distinct.take(28))
         } else {
@@ -2644,56 +2462,33 @@ class MusicRepository(
 
     suspend fun buildWaveFromPlaylist(
         playlistId: String,
-        tuning: WaveTuning = WaveTuning()
+        tuning: WaveTuning = WaveTuning(),
+        language: WaveLanguage = WaveLanguage.ALL
     ): Result<List<Track>> = withContext(Dispatchers.IO) {
-        val seedTracks = getPlaylistTracksOnce(playlistId)
-        if (seedTracks.isEmpty()) {
-            return@withContext Result.failure(IllegalStateException("В плейлисте пока нет треков для волны"))
-        }
         val currentSettings = settingsStore.settingsFlow.first()
-        if (currentSettings.offlineModeOnly) {
-            val offlinePool = (seedTracks.filter { it.isDownloaded } + dao.getDownloadedTracks().map { it.toDomain() })
-                .distinctBy { it.id }
-                .shuffled()
-            return@withContext if (offlinePool.isNotEmpty()) {
-                Result.success(interleaveWaveTracks(offlinePool))
-            } else {
-                Result.failure(IllegalStateException("В офлайн-режиме нет скачанных треков"))
-            }
-        }
-
-        val topArtists = seedTracks
-            .map { InnerTubeClient.cleanArtistName(it.artist) }
-            .filter { it.length >= 2 && !it.equals("Неизвестный исполнитель", ignoreCase = true) }
-            .groupingBy { it.lowercase() }
-            .eachCount()
-            .entries
-            .sortedByDescending { it.value }
-            .take(3)
-            .map { it.key }
-
-        val moodHint = tuning.mood?.searchHint ?: tuning.activity?.searchHint ?: ""
-        val queries = (topArtists.map { "$it $moodHint".trim() } + listOfNotNull(
-            seedTracks.shuffled().firstOrNull()?.let { "${InnerTubeClient.cleanArtistName(it.artist)} similar mix".trim() }
-        )).distinct().take(3)
-
-        val token = tokenStore.getYandexToken()
-        val discovered = coroutineScope {
-            queries.map { q ->
-                async {
-                    val ym = yandexClient.searchTracks(token, q).getOrDefault(emptyList())
-                    val multi = multiSourceClient.searchAcrossServices(q, limitPerService = 6, includePiped = false)
-                    val yt = innerTubeClient.searchMusicTracks(q, limit = 8).getOrDefault(emptyList())
-                    ym + multi + yt
+        val seedTracks = getPlaylistTracksOnce(playlistId)
+        val offlineFallback = if (currentSettings.offlineModeOnly) {
+            dao.getDownloadedTracks().map { it.toDomain() }
+        } else emptyList()
+        waveTasteEngine.buildWaveFromPlaylist(
+            playlistTracks = seedTracks,
+            config = WaveTasteConfig(
+                tuning = tuning,
+                language = language,
+                blockMadkid = currentSettings.blockMadkidEnabled,
+                blockPhonk = currentSettings.blockPhonkEnabled,
+                airfryerMode = currentSettings.airfryerModeEnabled
+            ),
+            offlineOnly = currentSettings.offlineModeOnly,
+            offlineFallbackTracks = offlineFallback,
+            fetchOnlineFn = { q ->
+                coroutineScope {
+                    val yt = async { innerTubeClient.searchMusicTracks(q, limit = 12).getOrDefault(emptyList()) }
+                    val multi = async { multiSourceClient.searchAcrossServices(q, limitPerService = 5, includePiped = false) }
+                    (yt.await() + multi.await()).distinctBy { it.id }
                 }
-            }.flatMap { it.await() }
-        }
-
-        val combined = (seedTracks.shuffled().take(10) + discovered.shuffled())
-            .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-        val result = interleaveWaveTracks(combined)
-        if (result.isNotEmpty()) Result.success(result)
-        else Result.failure(IllegalStateException("Не удалось собрать волну по плейлисту"))
+            }
+        )
     }
 
     /**
@@ -2716,42 +2511,14 @@ class MusicRepository(
         return output
     }
 
-    suspend fun fetchTrendingChart(): Result<List<Track>> = withContext(Dispatchers.IO) {
-        val currentSettings = settingsStore.settingsFlow.first()
-        if (currentSettings.offlineModeOnly) {
-            return@withContext Result.success(dao.getDownloadedTracks().map { it.toDomain() }.take(10))
-        }
-        val token = tokenStore.getYandexToken()
-        val yandexChart = yandexClient.fetchChartTracks(token).getOrDefault(emptyList())
-        if (yandexChart.isNotEmpty()) {
-            return@withContext Result.success(yandexChart)
-        }
-        val fallback = coroutineScope {
-            val multiDef = async { multiSourceClient.searchAcrossServices("top hits 2025", limitPerService = 10, includePiped = false) }
-            val ytDef = async { innerTubeClient.searchMusicTracks("top hits chart 2025", limit = 15).getOrDefault(emptyList()) }
-            (multiDef.await() + ytDef.await())
-                .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-        }
-        if (fallback.isNotEmpty()) Result.success(fallback)
-        else Result.failure(IllegalStateException("Не удалось загрузить тренды"))
-    }
+    suspend fun loadHomeContent(forceRefresh: Boolean = false): Result<HomeContentBundle> =
+        homeMixResolver.loadHomeContent(forceRefresh = forceRefresh, isNetworkAvailable = isNetworkAvailable())
 
-    suspend fun loadMixTracks(mix: HomeMixCard): Result<List<Track>> = withContext(Dispatchers.IO) {
-        if (mix.id == "mix_likes") {
-            val liked = dao.observeLikedTracks().first().map { it.toDomain() }
-            if (liked.isNotEmpty()) return@withContext Result.success(liked.shuffled())
-        }
-        val token = tokenStore.getYandexToken()
-        val combined = coroutineScope {
-            val ymDef = async { yandexClient.searchTracks(token, mix.queryHint).getOrDefault(emptyList()) }
-            val multiDef = async { multiSourceClient.searchAcrossServices(mix.queryHint, limitPerService = 10, includePiped = false) }
-            val ytDef = async { innerTubeClient.searchMusicTracks(mix.queryHint, limit = 16).getOrDefault(emptyList()) }
-            (ymDef.await() + multiDef.await() + ytDef.await())
-                .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-        }
-        if (combined.isNotEmpty()) Result.success(combined.shuffled())
-        else Result.failure(IllegalStateException("Не удалось загрузить подборку «${mix.title}»"))
-    }
+    suspend fun fetchTrendingChart(): Result<List<Track>> =
+        homeMixResolver.resolveTrendingChart(isNetworkAvailable = isNetworkAvailable())
+
+    suspend fun loadMixTracks(mix: HomeMixCard): Result<List<Track>> =
+        homeMixResolver.loadMixTracks(mix)
 
     suspend fun loadArtistRadio(artistName: String): Result<List<Track>> = withContext(Dispatchers.IO) {
         val token = tokenStore.getYandexToken()
@@ -2783,17 +2550,31 @@ class MusicRepository(
             candidates.take(6).map { cand ->
                 async {
                     val query = "${cand.artist} ${cand.title}".trim()
-                    val ym = yandexClient.searchTracks(token, query).getOrDefault(emptyList()).firstOrNull()
-                    val track = ym ?: innerTubeClient.searchMusicTracks(query, limit = 3).getOrDefault(emptyList()).firstOrNull()
-                        ?: multiSourceClient.searchAcrossServices(query, limitPerService = 2, includePiped = false).firstOrNull()
-                        ?: Track(
-                            id = "lrc_${sha256Hex("${cand.artist}|${cand.title}")}",
+                    val track = if (!cand.youtubeVideoId.isNullOrBlank()) {
+                        Track(
+                            id = "yt_${cand.youtubeVideoId}",
+                            youtubeVideoId = cand.youtubeVideoId,
                             title = cand.title,
                             artist = cand.artist,
-                            album = "",
-                            durationMs = 0L,
-                            source = cand.source.uppercase()
+                            album = cand.album,
+                            durationMs = cand.durationMs,
+                            coverUrl = cand.coverUrl,
+                            source = "INNERTUBE"
                         )
+                    } else {
+                        val ym = yandexClient.searchTracks(token, query).getOrDefault(emptyList()).firstOrNull()
+                        ym ?: innerTubeClient.searchMusicTracks(query, limit = 3).getOrDefault(emptyList()).firstOrNull()
+                            ?: multiSourceClient.searchAcrossServices(query, limitPerService = 2, includePiped = false).firstOrNull()
+                            ?: Track(
+                                id = "lrc_${sha256Hex("${cand.artist}|${cand.title}")}",
+                                title = cand.title,
+                                artist = cand.artist,
+                                album = cand.album,
+                                durationMs = cand.durationMs,
+                                coverUrl = cand.coverUrl,
+                                source = cand.source.uppercase()
+                            )
+                    }
                     LyricSnippetHit(track = track, matchedLine = cand.matchedLine, source = cand.source)
                 }
             }.map { it.await() }
@@ -2873,10 +2654,21 @@ class MusicRepository(
         )
     }
 
-    suspend fun resolveUncensoredStream(track: Track): Result<ResolvedStream> {
+    suspend fun resolveUncensoredStream(track: Track): Result<ResolvedStream> = withContext(Dispatchers.IO) {
+        forcedUncensoredTrackIds.add(track.id)
         invalidateCachedStream(track.id)
-        return resolveAndStreamWithLocalCache(
-            track = track,
+        val existingDb = dao.getTrackById(track.id)
+        val oldPaths = listOfNotNull(track.localFilePath, existingDb?.localFilePath).distinct()
+        for (p in oldPaths) {
+            runCatching {
+                val f = File(p)
+                if (f.exists() && isPathInsideTracksDir(f)) f.delete()
+            }
+        }
+        runCatching { dao.updateTrackDownload(track.id, null, 0L) }
+        val cleanTrack = track.copy(localFilePath = null)
+        resolveAndStreamWithLocalCache(
+            track = cleanTrack,
             excludedSources = setOf(StreamSource.YANDEX_DIRECT),
             forceRefresh = true
         )

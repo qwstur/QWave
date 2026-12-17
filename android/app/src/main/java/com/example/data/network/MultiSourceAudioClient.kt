@@ -5,6 +5,7 @@ import com.example.data.model.AudioQuality
 import com.example.data.model.ResolvedStream
 import com.example.data.model.StreamSource
 import com.example.data.model.Track
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -14,11 +15,15 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -33,7 +38,7 @@ sealed interface MultiSourceStreamOutcome {
  * playback and downloads across all regions (including networks where YouTube/SoundCloud are throttled):
  * - Hitmo MP3 open catalog (direct 320kbps HTTPS MP3s, full Russian + international chart coverage)
  * - JioSaavn public JSON API (direct 320/160kbps HTTPS AAC/MP4 streams)
- * - SoundCloud (public v2 API with dynamic client_id discovery, progressive MP3 & HLS)
+ * - SoundCloud (public v2 API with dynamic client_id discovery, progressive MP3 & HLS fMP4/MP3)
  * - Piped (parallel multi-instance YouTube Music audio relay)
  * - Invidious (parallel multi-instance YouTube adaptive audio relay)
  * - Audius (open decentralized full-track HTTPS catalog & streams)
@@ -48,16 +53,55 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         .retryOnConnectionFailure(false)
         .build()
 
+    // Probe client with enough headroom for 1MB + tail PoToken verification
+    private val probeHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(2000, TimeUnit.MILLISECONDS)
+        .readTimeout(4500, TimeUnit.MILLISECONDS)
+        .callTimeout(5000, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
+
+    // Dedicated client for SoundCloud HLS playlist & segment downloads
+    private val hlsHttpClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(4000, TimeUnit.MILLISECONDS)
+        .readTimeout(8000, TimeUnit.MILLISECONDS)
+        .callTimeout(25000, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
     // Direct stream URLs already discovered during Hitmo/Saavn searches -> instant 0ms resolve on tap!
     private val preResolvedUrls = LruCache<String, ResolvedStream>(160)
+    private val streamHeadersCache = LruCache<String, Map<String, String>>(160)
 
     fun getPreResolvedStream(trackId: String): ResolvedStream? =
         synchronized(preResolvedUrls) { preResolvedUrls.get(trackId) }
 
+    fun getHeadersForUrl(url: String): Map<String, String> {
+        synchronized(streamHeadersCache) {
+            streamHeadersCache.get(url)?.let { return it }
+        }
+        val lower = url.lowercase()
+        if (lower.contains("hitmotop.com") || lower.contains("hitmcdn.com")) {
+            val origin = url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}/" } ?: "https://eu.hitmotop.com/"
+            return mapOf(
+                "User-Agent" to WEB_USER_AGENT,
+                "Referer" to origin
+            )
+        }
+        return mapOf("User-Agent" to WEB_USER_AGENT)
+    }
+
+    private fun recordStreamHeaders(url: String, headers: Map<String, String>) {
+        if (url.isBlank() || headers.isEmpty()) return
+        synchronized(streamHeadersCache) {
+            streamHeadersCache.put(url, headers)
+        }
+    }
+
     @Volatile
-    private var cachedSoundCloudClientId: String? = null
+    private var cachedSoundCloudClientId: String? = FALLBACK_SOUNDCLOUD_CLIENT_ID
     @Volatile
-    private var soundCloudClientIdFetchedAt: Long = 0L
+    private var soundCloudClientIdFetchedAt: Long = System.currentTimeMillis() - (5L * 3600_000L + 30L * 60_000L)
     @Volatile
     private var soundCloudClientIdNegativeUntil: Long = 0L
     private val soundCloudIdLock = Any()
@@ -65,7 +109,7 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
     private var inFlightSoundCloudId: CompletableDeferred<String?>? = null
 
     suspend fun warmUpInBackground() {
-        runCatching { getOrFetchSoundCloudClientId() }
+        runCatching { getOrFetchSoundCloudClientId(forceRefresh = true) }
     }
 
     /**
@@ -97,7 +141,7 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Hitmo Open MP3 Catalog (rus.hitmotop.com / eu.hitmotop.com)
+    // 1. Hitmo Open MP3 Catalog (eu.hitmotop.com / rus.hitmotop.com)
     // -------------------------------------------------------------------------
 
     private data class HitmoCandidate(
@@ -105,6 +149,7 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         val title: String,
         val artist: String,
         val mp3Url: String,
+        val refererHost: String,
         val coverUrl: String?,
         val durationMs: Long
     )
@@ -112,11 +157,16 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
     suspend fun searchHitmoTracks(query: String, limit: Int = 12): List<Track> = withContext(Dispatchers.IO) {
         fetchHitmoCandidates(query, limit).map { c ->
             val trackId = "hm_${c.id}"
+            recordStreamHeaders(
+                c.mp3Url,
+                mapOf("User-Agent" to WEB_USER_AGENT, "Referer" to c.refererHost)
+            )
             synchronized(preResolvedUrls) {
                 preResolvedUrls.put(
                     trackId,
                     ResolvedStream(
                         audioUrl = c.mp3Url,
+                        audioUserAgent = WEB_USER_AGENT,
                         source = StreamSource.HITMO,
                         mimeType = "audio/mpeg"
                     )
@@ -137,7 +187,8 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
     suspend fun resolveHitmoStream(
         artist: String,
         title: String,
-        targetDurationMs: Long
+        targetDurationMs: Long,
+        preferUncensored: Boolean = true
     ): MultiSourceStreamOutcome = withContext(Dispatchers.IO) {
         val cleanTitle = InnerTubeClient.cleanTrackTitle(title)
         val cleanArtist = InnerTubeClient.cleanArtistName(artist)
@@ -158,19 +209,41 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                 targetTitle = title,
                 cleanTitle = cleanTitle,
                 cleanArtist = cleanArtist,
-                targetDurationMs = targetDurationMs
+                targetDurationMs = targetDurationMs,
+                preferUncensored = preferUncensored
             )
         }.sortedByDescending { it.second }
 
-        val best = ranked.firstOrNull { it.second >= 40 }?.first
-            ?: return@withContext MultiSourceStreamOutcome.NotFound
-        MultiSourceStreamOutcome.Success(
-            ResolvedStream(
-                audioUrl = best.mp3Url,
-                source = StreamSource.HITMO,
-                mimeType = "audio/mpeg"
-            )
-        )
+        for ((cand, score) in ranked.take(3)) {
+            if (score < 38) break
+            val urlOptions = buildHitmoUrlVariants(cand.mp3Url, cand.refererHost)
+            for ((candUrl, ref) in urlOptions) {
+                val hdrs = mapOf("User-Agent" to WEB_USER_AGENT, "Referer" to ref)
+                if (verifyStreamPlayable(candUrl, targetDurationMs, hdrs)) {
+                    recordStreamHeaders(candUrl, hdrs)
+                    return@withContext MultiSourceStreamOutcome.Success(
+                        ResolvedStream(
+                            audioUrl = candUrl,
+                            audioUserAgent = WEB_USER_AGENT,
+                            source = StreamSource.HITMO,
+                            mimeType = "audio/mpeg"
+                        )
+                    )
+                }
+            }
+        }
+        MultiSourceStreamOutcome.NotFound
+    }
+
+    private fun buildHitmoUrlVariants(url: String, defaultReferer: String): List<Pair<String, String>> {
+        val originRef = url.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}/" } ?: defaultReferer
+        val variants = mutableListOf(url to originRef)
+        if (url.contains("rus.hitmotop.com", ignoreCase = true)) {
+            variants.add(url.replace("rus.hitmotop.com", "eu.hitmotop.com", ignoreCase = true) to "https://eu.hitmotop.com/")
+        } else if (url.contains("eu.hitmotop.com", ignoreCase = true)) {
+            variants.add(url.replace("eu.hitmotop.com", "rus.hitmotop.com", ignoreCase = true) to "https://rus.hitmotop.com/")
+        }
+        return variants.distinctBy { it.first }
     }
 
     private suspend fun fetchHitmoCandidates(query: String, limit: Int): List<HitmoCandidate> {
@@ -191,7 +264,10 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                     val html = resp.body?.string().orEmpty()
                     parseHitmoHtml(html, host, limit)
                 }
-            }.getOrDefault(emptyList())
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                emptyList()
+            }
         }
     }
 
@@ -206,6 +282,9 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             val rawJson = (match.groupValues[1].ifEmpty { match.groupValues[2] })
                 .replace("&quot;", "\"")
                 .replace("&#039;", "'")
+                .replace("&#39;", "'")
+                .replace("&#x27;", "'")
+                .replace("&apos;", "'")
                 .replace("&amp;", "&")
                 .trim()
             val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: continue
@@ -218,7 +297,7 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                 rawUrl.startsWith("/") -> "$baseHost$rawUrl"
                 else -> "$baseHost/$rawUrl"
             }
-            if (!fullUrl.startsWith("https://") || !seenUrls.add(fullUrl)) continue
+            if (!fullUrl.startsWith("https://") || fullUrl.contains("/get/cuts/") || !seenUrls.add(fullUrl)) continue
 
             val title = decodeHtmlEntities(obj.optString("title")).ifBlank { continue }
             val artist = decodeHtmlEntities(obj.optString("artist")).ifBlank { "Unknown" }
@@ -242,12 +321,14 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                 }
             }
 
+            val refererOrigin = fullUrl.toHttpUrlOrNull()?.let { "${it.scheme}://${it.host}/" } ?: "$baseHost/"
             results.add(
                 HitmoCandidate(
                     id = id,
                     title = title,
                     artist = artist,
                     mp3Url = fullUrl,
+                    refererHost = refererOrigin,
                     coverUrl = coverUrl,
                     durationMs = durationMs
                 )
@@ -415,106 +496,158 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
     // 3. SoundCloud (api-v2.soundcloud.com)
     // -------------------------------------------------------------------------
 
-    suspend fun searchSoundCloudTracks(query: String, limit: Int = 12): List<Track> = withContext(Dispatchers.IO) {
-        val clientId = getOrFetchSoundCloudClientId() ?: return@withContext emptyList()
-        runCatching {
-            val url = "https://api-v2.soundcloud.com/search/tracks".toHttpUrl().newBuilder()
-                .addQueryParameter("q", query)
-                .addQueryParameter("client_id", clientId)
-                .addQueryParameter("limit", limit.toString())
-                .build()
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", WEB_USER_AGENT)
-                .header("Accept", "application/json")
-                .get()
-                .build()
+    private data class SoundCloudTranscodingChoice(
+        val url: String,
+        val isProgressive: Boolean,
+        val isHls: Boolean,
+        val mimeType: String,
+        val priority: Int
+    )
 
-            fastHttpClient.newCall(req).execute().use { response ->
-                if (!response.isSuccessful) {
+    suspend fun searchSoundCloudTracks(query: String, limit: Int = 12): List<Track> = withContext(Dispatchers.IO) {
+        for (attempt in 0..1) {
+            val clientId = getOrFetchSoundCloudClientId(forceRefresh = attempt > 0) ?: return@withContext emptyList()
+            var needRetry = false
+            val res = runCatching {
+                val url = "https://api-v2.soundcloud.com/search/tracks".toHttpUrl().newBuilder()
+                    .addQueryParameter("q", query)
+                    .addQueryParameter("client_id", clientId)
+                    .addQueryParameter("limit", limit.toString())
+                    .build()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", WEB_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+
+                fastHttpClient.newCall(req).execute().use { response ->
                     if (response.code == 401 || response.code == 403) {
-                        cachedSoundCloudClientId = null
+                        invalidateSoundCloudClientId()
+                        needRetry = true
+                        return@runCatching emptyList()
                     }
-                    return@runCatching emptyList()
-                }
-                val root = JSONObject(response.body?.string().orEmpty())
-                val collection = root.optJSONArray("collection") ?: JSONArray()
-                buildList {
-                    for (i in 0 until collection.length()) {
-                        val item = collection.optJSONObject(i) ?: continue
-                        parseSoundCloudTrack(item)?.let { add(it) }
+                    if (!response.isSuccessful) return@runCatching emptyList()
+                    val root = JSONObject(response.body?.string().orEmpty())
+                    val collection = root.optJSONArray("collection") ?: JSONArray()
+                    buildList {
+                        for (i in 0 until collection.length()) {
+                            val item = collection.optJSONObject(i) ?: continue
+                            parseSoundCloudTrack(item)?.let { add(it) }
+                        }
                     }
                 }
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                emptyList()
             }
-        }.getOrDefault(emptyList())
+            if (!needRetry) return@withContext res
+        }
+        emptyList()
     }
 
     suspend fun resolveSoundCloudById(
         scTrackId: String,
-        progressiveOnly: Boolean = false
+        progressiveOnly: Boolean = false,
+        preferUncensored: Boolean = true
     ): MultiSourceStreamOutcome = withContext(Dispatchers.IO) {
-        val clientId = getOrFetchSoundCloudClientId() ?: return@withContext MultiSourceStreamOutcome.NotFound
-        runCatching {
-            val url = "https://api-v2.soundcloud.com/tracks/$scTrackId".toHttpUrl().newBuilder()
-                .addQueryParameter("client_id", clientId)
-                .build()
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", WEB_USER_AGENT)
-                .get()
-                .build()
-            fastHttpClient.newCall(req).execute().use { response ->
-                if (response.code == 451) {
-                    return@withContext MultiSourceStreamOutcome.GeoBlocked(451, "Ограничение SoundCloud в вашем регионе (HTTP 451)")
+        for (attempt in 0..1) {
+            val clientId = getOrFetchSoundCloudClientId(forceRefresh = attempt > 0)
+                ?: return@withContext MultiSourceStreamOutcome.NotFound
+            var needRetry = false
+            val outcome = runCatching {
+                val url = "https://api-v2.soundcloud.com/tracks/$scTrackId".toHttpUrl().newBuilder()
+                    .addQueryParameter("client_id", clientId)
+                    .build()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", WEB_USER_AGENT)
+                    .get()
+                    .build()
+                fastHttpClient.newCall(req).execute().use { response ->
+                    if (response.code == 451) {
+                        return@runCatching MultiSourceStreamOutcome.GeoBlocked(451, "Ограничение SoundCloud в вашем регионе (HTTP 451)")
+                    }
+                    if (response.code == 401 || response.code == 403) {
+                        invalidateSoundCloudClientId()
+                        needRetry = true
+                        return@runCatching MultiSourceStreamOutcome.NotFound
+                    }
+                    if (!response.isSuccessful) return@runCatching MultiSourceStreamOutcome.NotFound
+                    val obj = JSONObject(response.body?.string().orEmpty())
+                    val durMs = obj.optLong("duration", 0L)
+                    resolveSoundCloudTranscoding(obj, clientId, progressiveOnly, durMs)
                 }
-                if (!response.isSuccessful) return@withContext MultiSourceStreamOutcome.NotFound
-                val obj = JSONObject(response.body?.string().orEmpty())
-                resolveSoundCloudTranscoding(obj, clientId, progressiveOnly)
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                MultiSourceStreamOutcome.NotFound
             }
-        }.getOrDefault(MultiSourceStreamOutcome.NotFound)
+            if (!needRetry) return@withContext outcome
+        }
+        MultiSourceStreamOutcome.NotFound
     }
 
     suspend fun resolveSoundCloudStream(
         artist: String,
         title: String,
         targetDurationMs: Long,
-        progressiveOnly: Boolean = false
+        progressiveOnly: Boolean = false,
+        preferUncensored: Boolean = true
     ): MultiSourceStreamOutcome = withContext(Dispatchers.IO) {
-        val clientId = getOrFetchSoundCloudClientId() ?: return@withContext MultiSourceStreamOutcome.NotFound
         val cleanTitle = InnerTubeClient.cleanTrackTitle(title)
         val cleanArtist = InnerTubeClient.cleanArtistName(artist)
         val query = "$cleanArtist $cleanTitle".trim()
+        if (query.isBlank()) return@withContext MultiSourceStreamOutcome.NotFound
 
         var sawGeoBlock = false
-        val candidatesJson = runCatching {
-            val url = "https://api-v2.soundcloud.com/search/tracks".toHttpUrl().newBuilder()
-                .addQueryParameter("q", query)
-                .addQueryParameter("client_id", clientId)
-                .addQueryParameter("limit", "10")
-                .build()
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", WEB_USER_AGENT)
-                .get()
-                .build()
-            fastHttpClient.newCall(req).execute().use { response ->
-                if (response.code == 451) {
-                    sawGeoBlock = true
-                    return@runCatching emptyList<JSONObject>()
-                }
-                if (!response.isSuccessful) return@runCatching emptyList<JSONObject>()
-                val arr = JSONObject(response.body?.string().orEmpty()).optJSONArray("collection") ?: JSONArray()
-                buildList {
-                    for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { add(it) }
+        var activeClientId: String? = null
+        var candidatesJson: List<JSONObject> = emptyList()
+
+        for (attempt in 0..1) {
+            val clientId = getOrFetchSoundCloudClientId(forceRefresh = attempt > 0)
+                ?: return@withContext MultiSourceStreamOutcome.NotFound
+            activeClientId = clientId
+            var needRetry = false
+            candidatesJson = runCatching {
+                val url = "https://api-v2.soundcloud.com/search/tracks".toHttpUrl().newBuilder()
+                    .addQueryParameter("q", query)
+                    .addQueryParameter("client_id", clientId)
+                    .addQueryParameter("limit", "10")
+                    .build()
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", WEB_USER_AGENT)
+                    .get()
+                    .build()
+                fastHttpClient.newCall(req).execute().use { response ->
+                    if (response.code == 451) {
+                        sawGeoBlock = true
+                        return@runCatching emptyList<JSONObject>()
+                    }
+                    if (response.code == 401 || response.code == 403) {
+                        invalidateSoundCloudClientId()
+                        needRetry = true
+                        return@runCatching emptyList<JSONObject>()
+                    }
+                    if (!response.isSuccessful) return@runCatching emptyList<JSONObject>()
+                    val arr = JSONObject(response.body?.string().orEmpty()).optJSONArray("collection") ?: JSONArray()
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { add(it) }
+                        }
                     }
                 }
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                emptyList()
             }
-        }.getOrDefault(emptyList())
+            if (!needRetry) break
+        }
 
         if (sawGeoBlock) {
             return@withContext MultiSourceStreamOutcome.GeoBlocked(451, "SoundCloud ограничил доступ в вашем регионе (HTTP 451)")
         }
+        val cid = activeClientId ?: return@withContext MultiSourceStreamOutcome.NotFound
         if (candidatesJson.isEmpty()) return@withContext MultiSourceStreamOutcome.NotFound
 
         val ranked = candidatesJson.mapNotNull { obj ->
@@ -525,7 +658,7 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             }
             if (policy.equals("SNIP", ignoreCase = true)) return@mapNotNull null
             val duration = obj.optLong("duration", 0L)
-            if (duration < 35_000L) return@mapNotNull null
+            if (duration < 45_000L && (targetDurationMs <= 0L || targetDurationMs >= 55_000L)) return@mapNotNull null
 
             val candTitle = obj.optString("title")
             val candArtist = obj.optJSONObject("user")?.optString("username").orEmpty()
@@ -536,14 +669,15 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                 targetTitle = title,
                 cleanTitle = cleanTitle,
                 cleanArtist = cleanArtist,
-                targetDurationMs = targetDurationMs
+                targetDurationMs = targetDurationMs,
+                preferUncensored = preferUncensored
             )
             obj to score
         }.sortedByDescending { it.second }
 
-        for ((candidate, score) in ranked.take(3)) {
-            if (score < 45) continue
-            when (val outcome = resolveSoundCloudTranscoding(candidate, clientId, progressiveOnly)) {
+        for ((candidate, score) in ranked.take(5)) {
+            if (score < 38) break
+            when (val outcome = resolveSoundCloudTranscoding(candidate, cid, progressiveOnly, targetDurationMs)) {
                 is MultiSourceStreamOutcome.Success -> return@withContext outcome
                 is MultiSourceStreamOutcome.GeoBlocked -> sawGeoBlock = true
                 MultiSourceStreamOutcome.NotFound -> Unit
@@ -557,10 +691,54 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         }
     }
 
-    private fun resolveSoundCloudTranscoding(
+    private fun selectSoundCloudTranscodings(transcodings: JSONArray?): List<SoundCloudTranscodingChoice> {
+        if (transcodings == null) return emptyList()
+        return buildList {
+            for (i in 0 until transcodings.length()) {
+                val t = transcodings.optJSONObject(i) ?: continue
+                if (t.optBoolean("snipped", false)) continue
+                val url = t.optString("url").takeIf { it.startsWith("https://") } ?: continue
+                if (url.contains("/preview/", ignoreCase = true)) continue
+                val fmt = t.optJSONObject("format")
+                val protocol = fmt?.optString("protocol").orEmpty().lowercase()
+                val mime = fmt?.optString("mime_type").orEmpty().lowercase()
+
+                when (protocol) {
+                    "progressive" -> add(
+                        SoundCloudTranscodingChoice(
+                            url = url,
+                            isProgressive = true,
+                            isHls = false,
+                            mimeType = mime.ifBlank { "audio/mpeg" },
+                            priority = 3
+                        )
+                    )
+                    "hls" -> {
+                        // Support clear fMP4 AAC (aac_160k / aac_96k) and MP3 HLS; skip DRM/encrypted or unsupported ogg/opus HLS
+                        val isMp4 = mime.contains("mp4")
+                        val isMpeg = mime.contains("mpeg")
+                        if (isMp4 || isMpeg) {
+                            add(
+                                SoundCloudTranscodingChoice(
+                                    url = url,
+                                    isProgressive = false,
+                                    isHls = true,
+                                    mimeType = if (isMp4) "audio/mp4" else "audio/mpeg",
+                                    priority = if (isMp4) 2 else 1
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }.sortedByDescending { it.priority }
+    }
+
+    private suspend fun resolveSoundCloudTranscoding(
         trackObj: JSONObject,
         clientId: String,
-        progressiveOnly: Boolean
+        progressiveOnly: Boolean,
+        targetDurationMs: Long = 0L
     ): MultiSourceStreamOutcome {
         val policy = trackObj.optString("policy", "ALLOW")
         if (policy.equals("BLOCK", ignoreCase = true)) {
@@ -568,25 +746,15 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         }
         val transcodings = trackObj.optJSONObject("media")?.optJSONArray("transcodings")
             ?: return MultiSourceStreamOutcome.NotFound
+        val ordered = selectSoundCloudTranscodings(transcodings)
+        if (ordered.isEmpty()) return MultiSourceStreamOutcome.NotFound
 
-        val ordered = buildList {
-            for (i in 0 until transcodings.length()) {
-                val t = transcodings.optJSONObject(i) ?: continue
-                val url = t.optString("url").takeIf { it.startsWith("https://") } ?: continue
-                val protocol = t.optJSONObject("format")?.optString("protocol").orEmpty()
-                val mime = t.optJSONObject("format")?.optString("mime_type").orEmpty()
-                val isProgressive = protocol.equals("progressive", ignoreCase = true)
-                val isHls = protocol.equals("hls", ignoreCase = true)
-                if (isProgressive || (!progressiveOnly && isHls)) {
-                    val normalizedMime = if (isHls) "application/x-mpegURL" else mime
-                    add(Triple(url, isProgressive, normalizedMime))
-                }
-            }
-        }.sortedByDescending { it.second }
+        val trackDurMs = trackObj.optLong("duration", 0L).takeIf { it > 0L } ?: targetDurationMs
+        val minBytes = if (trackDurMs >= 75_000L) MIN_LONG_TRACK_BYTES else 16_384L
 
-        for ((transcodingUrl, _, mime) in ordered) {
+        for (choice in ordered) {
             val streamOutcome = runCatching {
-                val resolvedReqUrl = transcodingUrl.toHttpUrl().newBuilder()
+                val resolvedReqUrl = choice.url.toHttpUrl().newBuilder()
                     .addQueryParameter("client_id", clientId)
                     .build()
                 val req = Request.Builder()
@@ -594,24 +762,94 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                     .header("User-Agent", WEB_USER_AGENT)
                     .get()
                     .build()
-                fastHttpClient.newCall(req).execute().use { resp ->
+                val finalUrl = fastHttpClient.newCall(req).execute().use { resp ->
                     if (resp.code == 451) {
                         return@runCatching MultiSourceStreamOutcome.GeoBlocked(451, "Региональное ограничение SoundCloud (HTTP 451)")
                     }
+                    if (resp.code == 401 || resp.code == 403) {
+                        invalidateSoundCloudClientId()
+                        return@runCatching MultiSourceStreamOutcome.NotFound
+                    }
                     if (!resp.isSuccessful) return@runCatching MultiSourceStreamOutcome.NotFound
-                    val finalUrl = JSONObject(resp.body?.string().orEmpty())
+                    JSONObject(resp.body?.string().orEmpty())
                         .optString("url")
                         .takeIf { it.startsWith("https://") }
-                        ?: return@runCatching MultiSourceStreamOutcome.NotFound
+                } ?: return@runCatching MultiSourceStreamOutcome.NotFound
+
+                if (choice.isProgressive) {
+                    if (!verifyStreamPlayable(finalUrl, trackDurMs)) {
+                        return@runCatching MultiSourceStreamOutcome.NotFound
+                    }
                     MultiSourceStreamOutcome.Success(
                         ResolvedStream(
                             audioUrl = finalUrl,
+                            audioUserAgent = WEB_USER_AGENT,
                             source = StreamSource.SOUNDCLOUD,
-                            mimeType = mime.ifBlank { "audio/mpeg" }
+                            mimeType = choice.mimeType
                         )
                     )
+                } else {
+                    val parsed = when (val plRes = parseHlsPlaylist(hlsHttpClient, finalUrl, choice.mimeType)) {
+                        is ParsedHlsOutcome.GeoBlocked -> return@runCatching MultiSourceStreamOutcome.GeoBlocked(
+                            451,
+                            "Региональное ограничение SoundCloud HLS (HTTP 451)"
+                        )
+                        is ParsedHlsOutcome.Invalid -> return@runCatching MultiSourceStreamOutcome.NotFound
+                        is ParsedHlsOutcome.Success -> plRes.playlist
+                    }
+
+                    if (!progressiveOnly) {
+                        MultiSourceStreamOutcome.Success(
+                            ResolvedStream(
+                                audioUrl = finalUrl,
+                                audioUserAgent = WEB_USER_AGENT,
+                                source = StreamSource.SOUNDCLOUD,
+                                mimeType = "application/x-mpegURL"
+                            )
+                        )
+                    } else {
+                        val cacheDir = resolveHlsCacheDir() ?: return@runCatching MultiSourceStreamOutcome.NotFound
+                        val ext = if (parsed.isMp4) "m4a" else "mp3"
+                        val keyHash = sha256Hex("${trackObj.optLong("id", 0L)}|$finalUrl").take(24)
+                        val targetFile = File(cacheDir, "sc_hls_${keyHash}.$ext")
+                        if (targetFile.exists() && targetFile.length() >= minBytes) {
+                            runCatching { targetFile.setLastModified(System.currentTimeMillis()) }
+                            return@runCatching MultiSourceStreamOutcome.Success(
+                                ResolvedStream(
+                                    audioUrl = targetFile.toURI().toString(),
+                                    source = StreamSource.SOUNDCLOUD,
+                                    mimeType = if (parsed.isMp4) "audio/mp4" else "audio/mpeg"
+                                )
+                            )
+                        }
+                        val partFile = File(cacheDir, "sc_hls_${keyHash}_${System.currentTimeMillis()}.part")
+                        val dlRes = downloadParsedHlsToFile(
+                            client = hlsHttpClient,
+                            playlist = parsed,
+                            partFile = partFile,
+                            targetFile = targetFile,
+                            headers = mapOf("User-Agent" to WEB_USER_AGENT),
+                            minBytes = minBytes,
+                            maxBytes = MAX_CACHEABLE_TRACK_BYTES
+                        )
+                        if (dlRes.isSuccess) {
+                            pruneHlsCacheDirIfNeeded(cacheDir)
+                            MultiSourceStreamOutcome.Success(
+                                ResolvedStream(
+                                    audioUrl = targetFile.toURI().toString(),
+                                    source = StreamSource.SOUNDCLOUD,
+                                    mimeType = if (parsed.isMp4) "audio/mp4" else "audio/mpeg"
+                                )
+                            )
+                        } else {
+                            MultiSourceStreamOutcome.NotFound
+                        }
+                    }
                 }
-            }.getOrDefault(MultiSourceStreamOutcome.NotFound)
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                MultiSourceStreamOutcome.NotFound
+            }
 
             if (streamOutcome is MultiSourceStreamOutcome.Success || streamOutcome is MultiSourceStreamOutcome.GeoBlocked) {
                 return streamOutcome
@@ -620,13 +858,37 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         return MultiSourceStreamOutcome.NotFound
     }
 
+    suspend fun downloadHlsStreamToFile(
+        m3u8Url: String,
+        partFile: File,
+        targetFile: File,
+        headers: Map<String, String> = emptyMap(),
+        minBytes: Long = 16_384L,
+        maxBytes: Long = MAX_CACHEABLE_TRACK_BYTES,
+        onBytesWritten: ((Long) -> Unit)? = null
+    ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
+        downloadHlsToFileWithClient(
+            client = hlsHttpClient,
+            m3u8Url = m3u8Url,
+            partFile = partFile,
+            targetFile = targetFile,
+            headers = headers,
+            minBytes = minBytes,
+            maxBytes = maxBytes,
+            onBytesWritten = onBytesWritten
+        )
+    }
+
     private fun parseSoundCloudTrack(obj: JSONObject): Track? {
         val id = obj.optLong("id", 0L).takeIf { it > 0L } ?: return null
         val policy = obj.optString("policy", "ALLOW")
         if (policy.equals("SNIP", ignoreCase = true) || policy.equals("BLOCK", ignoreCase = true)) return null
         val title = obj.optString("title").takeIf { it.isNotBlank() } ?: return null
         val duration = obj.optLong("duration", 0L)
-        if (duration < 30_000L) return null
+        if (duration < 45_000L) return null
+        if (selectSoundCloudTranscodings(obj.optJSONObject("media")?.optJSONArray("transcodings")).isEmpty()) {
+            return null
+        }
         val artist = obj.optJSONObject("user")?.optString("username")?.ifBlank { "SoundCloud" } ?: "SoundCloud"
         val rawArtwork = obj.optString("artwork_url").takeIf { it.startsWith("https://") }
             ?: obj.optJSONObject("user")?.optString("avatar_url")?.takeIf { it.startsWith("https://") }
@@ -643,13 +905,18 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         )
     }
 
-    private suspend fun getOrFetchSoundCloudClientId(): String? {
+    private fun invalidateSoundCloudClientId() {
+        cachedSoundCloudClientId = null
+        soundCloudClientIdFetchedAt = 0L
+    }
+
+    private suspend fun getOrFetchSoundCloudClientId(forceRefresh: Boolean = false): String? {
         val now = System.currentTimeMillis()
         val existing = cachedSoundCloudClientId
-        if (!existing.isNullOrBlank() && now - soundCloudClientIdFetchedAt < 4 * 60 * 60 * 1000L) {
+        if (!forceRefresh && !existing.isNullOrBlank() && now - soundCloudClientIdFetchedAt < 6 * 60 * 60 * 1000L) {
             return existing
         }
-        if (now < soundCloudClientIdNegativeUntil) return null
+        if (!forceRefresh && now < soundCloudClientIdNegativeUntil) return null
 
         var shouldFetch = false
         val deferred = synchronized(soundCloudIdLock) {
@@ -662,7 +929,10 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             }
         }
         if (!shouldFetch) {
-            return runCatching { deferred.await() }.getOrNull()
+            return runCatching { deferred.await() }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                null
+            }
         }
 
         val found = try {
@@ -691,7 +961,7 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                                     .header("User-Agent", DESKTOP_USER_AGENT)
                                     .get()
                                     .build()
-                                fastHttpClient.newCall(jsReq).execute().use { resp ->
+                                probeHttpClient.newCall(jsReq).execute().use { resp ->
                                     if (!resp.isSuccessful) "" else resp.body?.string().orEmpty()
                                 }
                             }.getOrDefault("")
@@ -709,7 +979,10 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                     coroutineContext.cancelChildren()
                     cid
                 }
-            }.getOrNull()
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                null
+            }
         } finally {
             synchronized(soundCloudIdLock) {
                 inFlightSoundCloudId = null
@@ -722,7 +995,7 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             soundCloudClientIdFetchedAt = doneAt
             soundCloudClientIdNegativeUntil = 0L
         } else {
-            soundCloudClientIdNegativeUntil = doneAt + 180_000L
+            soundCloudClientIdNegativeUntil = doneAt + 60_000L
         }
         deferred.complete(found)
         return found
@@ -811,42 +1084,42 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                     val root = JSONObject(bodyStr)
                     val audioStreams = root.optJSONArray("audioStreams") ?: return@runCatching MultiSourceStreamOutcome.NotFound
 
-                    var bestUrl: String? = null
-                    var bestMime: String? = null
-                    var bestScore = Int.MIN_VALUE
-
-                    for (i in 0 until audioStreams.length()) {
-                        val s = audioStreams.optJSONObject(i) ?: continue
-                        val streamUrl = s.optString("url").takeIf { it.startsWith("https://") } ?: continue
-                        val mime = s.optString("mimeType")
-                        val bitrate = s.optInt("bitrate", 128_000)
-                        val codecBonus = when {
-                            mime.contains("mp4a") || mime.contains("m4a") -> 25
-                            mime.contains("opus") || mime.contains("webm") -> 20
-                            else -> 5
+                    val rankedStreams = buildList {
+                        for (i in 0 until audioStreams.length()) {
+                            val s = audioStreams.optJSONObject(i) ?: continue
+                            val streamUrl = s.optString("url").takeIf { it.startsWith("https://") } ?: continue
+                            if (streamUrl.contains(".m3u8", ignoreCase = true)) continue
+                            val mime = s.optString("mimeType")
+                            val bitrate = s.optInt("bitrate", 128_000)
+                            val codecBonus = when {
+                                mime.contains("mp4a") || mime.contains("m4a") -> 25
+                                mime.contains("opus") || mime.contains("webm") -> 20
+                                else -> 5
+                            }
+                            val score = 100 + codecBonus - abs(bitrate - targetBps) / 10_000
+                            add(Triple(streamUrl, mime.substringBefore(";"), score))
                         }
-                        val score = 100 + codecBonus - abs(bitrate - targetBps) / 10_000
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestUrl = streamUrl
-                            bestMime = mime.substringBefore(";")
+                    }.sortedByDescending { it.third }
+
+                    for ((candUrl, candMime, _) in rankedStreams.take(3)) {
+                        if (verifyStreamPlayable(candUrl, targetDurationMs)) {
+                            return@runCatching MultiSourceStreamOutcome.Success(
+                                ResolvedStream(
+                                    audioUrl = candUrl,
+                                    audioUserAgent = WEB_USER_AGENT,
+                                    source = StreamSource.PIPED,
+                                    youtubeVideoId = targetVideoId,
+                                    mimeType = candMime
+                                )
+                            )
                         }
                     }
-
-                    val finalUrl = bestUrl ?: return@runCatching MultiSourceStreamOutcome.NotFound
-                    if (!verifyPlayableAudioUrl(finalUrl)) {
-                        return@runCatching MultiSourceStreamOutcome.NotFound
-                    }
-                    MultiSourceStreamOutcome.Success(
-                        ResolvedStream(
-                            audioUrl = finalUrl,
-                            source = StreamSource.PIPED,
-                            youtubeVideoId = targetVideoId,
-                            mimeType = bestMime
-                        )
-                    )
+                    MultiSourceStreamOutcome.NotFound
                 }
-            }.getOrDefault(MultiSourceStreamOutcome.NotFound)
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                MultiSourceStreamOutcome.NotFound
+            }
         }
     }
 
@@ -856,7 +1129,8 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
 
     suspend fun resolveInvidiousStream(
         videoId: String,
-        quality: AudioQuality
+        quality: AudioQuality,
+        targetDurationMs: Long = 0L
     ): MultiSourceStreamOutcome = withContext(Dispatchers.IO) {
         val targetBps = quality.targetBitrateKbps * 1000
         raceStreamInstances(INVIDIOUS_INSTANCES) { instance ->
@@ -878,38 +1152,39 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                     val formats = JSONObject(body).optJSONArray("adaptiveFormats")
                         ?: return@runCatching MultiSourceStreamOutcome.NotFound
 
-                    var bestUrl: String? = null
-                    var bestMime: String? = null
-                    var bestScore = Int.MIN_VALUE
+                    val rankedFormats = buildList {
+                        for (i in 0 until formats.length()) {
+                            val f = formats.optJSONObject(i) ?: continue
+                            val type = f.optString("type")
+                            if (!type.startsWith("audio/")) continue
+                            val url = f.optString("url").takeIf { it.startsWith("https://") } ?: continue
+                            if (url.contains(".m3u8", ignoreCase = true)) continue
+                            val bitrate = f.optString("bitrate").toIntOrNull() ?: 128_000
+                            val codecBonus = if (type.contains("mp4a")) 25 else 15
+                            val score = 100 + codecBonus - abs(bitrate - targetBps) / 10_000
+                            add(Triple(url, type.substringBefore(";"), score))
+                        }
+                    }.sortedByDescending { it.third }
 
-                    for (i in 0 until formats.length()) {
-                        val f = formats.optJSONObject(i) ?: continue
-                        val type = f.optString("type")
-                        if (!type.startsWith("audio/")) continue
-                        val url = f.optString("url").takeIf { it.startsWith("https://") } ?: continue
-                        val bitrate = f.optString("bitrate").toIntOrNull() ?: 128_000
-                        val score = 100 - abs(bitrate - targetBps) / 10_000
-                        if (score > bestScore) {
-                            bestScore = score
-                            bestUrl = url
-                            bestMime = type.substringBefore(";")
+                    for ((candUrl, candMime, _) in rankedFormats.take(3)) {
+                        if (verifyStreamPlayable(candUrl, targetDurationMs)) {
+                            return@runCatching MultiSourceStreamOutcome.Success(
+                                ResolvedStream(
+                                    audioUrl = candUrl,
+                                    audioUserAgent = WEB_USER_AGENT,
+                                    source = StreamSource.INVIDIOUS,
+                                    youtubeVideoId = videoId,
+                                    mimeType = candMime
+                                )
+                            )
                         }
                     }
-
-                    val finalUrl = bestUrl ?: return@runCatching MultiSourceStreamOutcome.NotFound
-                    if (!verifyPlayableAudioUrl(finalUrl)) {
-                        return@runCatching MultiSourceStreamOutcome.NotFound
-                    }
-                    MultiSourceStreamOutcome.Success(
-                        ResolvedStream(
-                            audioUrl = finalUrl,
-                            source = StreamSource.INVIDIOUS,
-                            youtubeVideoId = videoId,
-                            mimeType = bestMime
-                        )
-                    )
+                    MultiSourceStreamOutcome.NotFound
                 }
-            }.getOrDefault(MultiSourceStreamOutcome.NotFound)
+            }.getOrElse { e ->
+                if (e is CancellationException) throw e
+                MultiSourceStreamOutcome.NotFound
+            }
         }
     }
 
@@ -1069,19 +1344,70 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         result
     }
 
-    private fun verifyPlayableAudioUrl(url: String): Boolean = runCatching {
-        val req = Request.Builder()
-            .url(url)
-            .header("User-Agent", WEB_USER_AGENT)
-            .header("Accept", "*/*")
-            .header("Range", "bytes=0-1")
-            .get()
-            .build()
-        fastHttpClient.newCall(req).execute().use { resp ->
-            if (resp.code !in 200..299 && resp.code != 206) return@runCatching false
-            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
-            !ct.contains("text/html") && !ct.contains("application/json")
+    private fun verifyStreamPlayable(
+        url: String,
+        targetDurationMs: Long = 0L,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Boolean = runCatching {
+        if (!url.startsWith("https://", ignoreCase = true) || url.contains(".m3u8", ignoreCase = true)) {
+            return@runCatching false
         }
+        val baseHeaders = buildMap {
+            put("User-Agent", WEB_USER_AGENT)
+            put("Accept", "*/*")
+            putAll(extraHeaders)
+        }
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("Range", "bytes=0-1023")
+            .get()
+        baseHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        val totalBytes = probeHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (!resp.isSuccessful && resp.code != 206) return@runCatching false
+            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
+            if (ct.contains("text/html") || ct.contains("application/json")) return@runCatching false
+            val cr = resp.header("Content-Range").orEmpty()
+            val totalFromCr = if (cr.contains("/")) cr.substringAfterLast("/").trim().toLongOrNull() ?: 0L else 0L
+            val cl = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: 0L
+            if (totalFromCr > 0L) totalFromCr else if (resp.code == 200) cl else 0L
+        }
+
+        if (totalBytes in 1L..19_999L) return@runCatching false
+        if (targetDurationMs >= 130_000L && totalBytes in 1L..849_999L) return@runCatching false
+        if (targetDurationMs >= 65_000L && totalBytes in 1L..249_999L) return@runCatching false
+
+        if (url.contains("googlevideo.com", ignoreCase = true)) {
+            if (totalBytes > 1_100_000L) {
+                val p1m = Request.Builder().url(url).header("Range", "bytes=1048576-1049599").get()
+                baseHeaders.forEach { (k, v) -> p1m.header(k, v) }
+                if (!probeHttpClient.newCall(p1m.build()).execute().use { it.isSuccessful || it.code == 206 }) {
+                    return@runCatching false
+                }
+                val probeEnd = totalBytes - 1L
+                val probeStart = (totalBytes - 1024L).coerceIn(0L, probeEnd)
+                val pTail = Request.Builder().url(url).header("Range", "bytes=$probeStart-$probeEnd").get()
+                baseHeaders.forEach { (k, v) -> pTail.header(k, v) }
+                if (!probeHttpClient.newCall(pTail.build()).execute().use { it.isSuccessful || it.code == 206 }) {
+                    return@runCatching false
+                }
+            } else if (totalBytes > 1024L) {
+                val probeEnd = totalBytes - 1L
+                val probeStart = (totalBytes - 1024L).coerceIn(0L, probeEnd)
+                val pTail = Request.Builder().url(url).header("Range", "bytes=$probeStart-$probeEnd").get()
+                baseHeaders.forEach { (k, v) -> pTail.header(k, v) }
+                if (!probeHttpClient.newCall(pTail.build()).execute().use { it.isSuccessful || it.code == 206 }) {
+                    return@runCatching false
+                }
+            } else if (totalBytes == 0L && targetDurationMs >= 130_000L) {
+                val p1m = Request.Builder().url(url).header("Range", "bytes=1048576-1049599").get()
+                baseHeaders.forEach { (k, v) -> p1m.header(k, v) }
+                if (!probeHttpClient.newCall(p1m.build()).execute().use { it.isSuccessful || it.code == 206 }) {
+                    return@runCatching false
+                }
+            }
+        }
+        true
     }.getOrDefault(false)
 
     internal fun scoreCandidate(
@@ -1091,7 +1417,8 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         targetTitle: String,
         cleanTitle: String,
         cleanArtist: String,
-        targetDurationMs: Long
+        targetDurationMs: Long,
+        preferUncensored: Boolean = true
     ): Int = Companion.scoreCandidate(
         candTitle = candTitle,
         candArtist = candArtist,
@@ -1099,7 +1426,8 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         targetTitle = targetTitle,
         cleanTitle = cleanTitle,
         cleanArtist = cleanArtist,
-        targetDurationMs = targetDurationMs
+        targetDurationMs = targetDurationMs,
+        preferUncensored = preferUncensored
     )
 
     private fun parseMinutesSecondsMs(text: String): Long {
@@ -1117,9 +1445,22 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             .replace("&quot;", "\"")
             .replace("&#039;", "'")
             .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&apos;", "'")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .trim()
+    }
+
+    internal data class ParsedHlsPlaylist(
+        val segmentUrls: List<String>,
+        val isMp4: Boolean
+    )
+
+    internal sealed interface ParsedHlsOutcome {
+        data class Success(val playlist: ParsedHlsPlaylist) : ParsedHlsOutcome
+        data object GeoBlocked : ParsedHlsOutcome
+        data object Invalid : ParsedHlsOutcome
     }
 
     companion object {
@@ -1128,11 +1469,213 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
 
+        private const val FALLBACK_SOUNDCLOUD_CLIENT_ID = "7TU25ksePHAUljYcNwlDpH2HcSuW6ILQ"
         private const val AUDIUS_HOST = "https://discoveryprovider.audius.co"
+        private const val MIN_LONG_TRACK_BYTES = 650L * 1024L
+        private const val MAX_CACHEABLE_TRACK_BYTES = 25L * 1024L * 1024L
+        private const val HLS_CACHE_MAX_BYTES = 140L * 1024L * 1024L
+        private const val HLS_CACHE_TRIM_TARGET_BYTES = 100L * 1024L * 1024L
+
+        @Volatile
+        private var configuredHlsCacheDir: File? = null
+
+        fun setHlsCacheDir(dir: File) {
+            runCatching { dir.mkdirs() }
+            configuredHlsCacheDir = dir
+        }
+
+        private fun resolveHlsCacheDir(): File? {
+            configuredHlsCacheDir?.let {
+                runCatching { it.mkdirs() }
+                if (it.exists() && it.canWrite()) return it
+            }
+            val tmp = System.getProperty("java.io.tmpdir")?.takeIf { it.isNotBlank() }?.let {
+                File(it, "qwave_hls_cache")
+            } ?: return null
+            runCatching { tmp.mkdirs() }
+            return tmp.takeIf { it.exists() && it.canWrite() }
+        }
+
+        private fun pruneHlsCacheDirIfNeeded(dir: File) {
+            runCatching {
+                val now = System.currentTimeMillis()
+                val files = dir.listFiles { f -> f.isFile && f.name.startsWith("sc_hls_") }?.toList().orEmpty()
+                files.filter { it.name.endsWith(".part") && now - it.lastModified() > 5L * 60_000L }
+                    .forEach { runCatching { it.delete() } }
+                val readyFiles = files.filter { !it.name.endsWith(".part") }
+                var total = readyFiles.sumOf { it.length() }
+                if (total <= HLS_CACHE_MAX_BYTES) return
+                for (f in readyFiles.sortedBy { it.lastModified() }) {
+                    if (total <= HLS_CACHE_TRIM_TARGET_BYTES) break
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) {
+                        total -= len
+                    }
+                }
+            }
+        }
+
+        private fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        internal fun parseHlsPlaylist(
+            client: OkHttpClient,
+            m3u8Url: String,
+            mimeHint: String = "",
+            headers: Map<String, String> = emptyMap()
+        ): ParsedHlsOutcome {
+            val reqBuilder = Request.Builder()
+                .url(m3u8Url)
+                .header("User-Agent", WEB_USER_AGENT)
+                .get()
+            headers.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+            val bodyText = runCatching {
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (resp.code == 451) return ParsedHlsOutcome.GeoBlocked
+                    if (!resp.isSuccessful) return ParsedHlsOutcome.Invalid
+                    resp.body?.string().orEmpty()
+                }
+            }.getOrNull() ?: return ParsedHlsOutcome.Invalid
+
+            if (!bodyText.contains("#EXTM3U")) return ParsedHlsOutcome.Invalid
+            if (HLS_ENCRYPTED_KEY_REGEX.containsMatchIn(bodyText)) return ParsedHlsOutcome.Invalid
+
+            val baseHttp = m3u8Url.toHttpUrlOrNull() ?: return ParsedHlsOutcome.Invalid
+            val urls = mutableListOf<String>()
+
+            // Include #EXT-X-MAP initialization segment (required for SoundCloud fMP4 AAC .m4s streams!)
+            HLS_MAP_URI_REGEX.find(bodyText)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }?.let { mapUri ->
+                baseHttp.resolve(mapUri)?.toString()?.let { urls.add(it) }
+            }
+
+            for (rawLine in bodyText.lineSequence()) {
+                val line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith("#")) continue
+                baseHttp.resolve(line)?.toString()?.let { urls.add(it) }
+            }
+
+            if (urls.isEmpty()) return ParsedHlsOutcome.Invalid
+            val isMp4 = mimeHint.contains("mp4", ignoreCase = true) ||
+                HLS_MP4_EXT_REGEX.containsMatchIn(urls.first())
+            return ParsedHlsOutcome.Success(ParsedHlsPlaylist(segmentUrls = urls, isMp4 = isMp4))
+        }
+
+        internal suspend fun downloadParsedHlsToFile(
+            client: OkHttpClient,
+            playlist: ParsedHlsPlaylist,
+            partFile: File,
+            targetFile: File,
+            headers: Map<String, String> = emptyMap(),
+            minBytes: Long = 16_384L,
+            maxBytes: Long = MAX_CACHEABLE_TRACK_BYTES,
+            onBytesWritten: ((Long) -> Unit)? = null
+        ): Result<File> = withContext(Dispatchers.IO) {
+            var completed = false
+            try {
+                partFile.parentFile?.mkdirs()
+                var received = 0L
+                FileOutputStream(partFile).use { output ->
+                    val batchSize = 8
+                    for (start in playlist.segmentUrls.indices step batchSize) {
+                        val end = (start + batchSize).coerceAtMost(playlist.segmentUrls.size)
+                        val batch = playlist.segmentUrls.subList(start, end)
+                        val buffers = coroutineScope {
+                            batch.map { segUrl ->
+                                async(Dispatchers.IO) {
+                                    val segReq = Request.Builder()
+                                        .url(segUrl)
+                                        .header("User-Agent", WEB_USER_AGENT)
+                                        .get()
+                                    headers.forEach { (k, v) -> segReq.header(k, v) }
+                                    client.newCall(segReq.build()).execute().use { segResp ->
+                                        if (!segResp.isSuccessful) {
+                                            error("HLS segment HTTP ${segResp.code}")
+                                        }
+                                        segResp.body?.bytes() ?: error("Empty HLS segment")
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                        for (buf in buffers) {
+                            received += buf.size
+                            if (received > maxBytes) {
+                                error("HLS stream exceeded max cacheable size")
+                            }
+                            output.write(buf)
+                            onBytesWritten?.invoke(received)
+                        }
+                    }
+                    output.flush()
+                }
+
+                if (received < minBytes) {
+                    error("Incomplete HLS download ($received bytes)")
+                }
+
+                val head = ByteArray(64)
+                val headLen = partFile.inputStream().use { it.read(head) }.coerceAtLeast(0)
+                val headStr = String(head, 0, headLen, Charsets.UTF_8).trimStart().lowercase()
+                if (headStr.startsWith("<!doctype") || headStr.startsWith("<html") || headStr.startsWith("{\"error")) {
+                    error("Non-audio HLS payload")
+                }
+
+                if (targetFile.exists()) runCatching { targetFile.delete() }
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    runCatching { partFile.delete() }
+                }
+                completed = true
+                Result.success(targetFile)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                Result.failure(t)
+            } finally {
+                if (!completed) {
+                    runCatching { partFile.delete() }
+                }
+            }
+        }
+
+        suspend fun downloadHlsToFileWithClient(
+            client: OkHttpClient,
+            m3u8Url: String,
+            partFile: File,
+            targetFile: File,
+            headers: Map<String, String> = emptyMap(),
+            minBytes: Long = 16_384L,
+            maxBytes: Long = MAX_CACHEABLE_TRACK_BYTES,
+            onBytesWritten: ((Long) -> Unit)? = null
+        ): Result<ResolvedStream> = withContext(Dispatchers.IO) {
+            val parsed = when (val plRes = parseHlsPlaylist(client, m3u8Url, "", headers)) {
+                is ParsedHlsOutcome.Success -> plRes.playlist
+                is ParsedHlsOutcome.GeoBlocked -> return@withContext Result.failure(IllegalStateException("HLS HTTP 451"))
+                is ParsedHlsOutcome.Invalid -> return@withContext Result.failure(IllegalStateException("Invalid or encrypted HLS playlist"))
+            }
+            val fileRes = downloadParsedHlsToFile(
+                client = client,
+                playlist = parsed,
+                partFile = partFile,
+                targetFile = targetFile,
+                headers = headers,
+                minBytes = minBytes,
+                maxBytes = maxBytes,
+                onBytesWritten = onBytesWritten
+            )
+            fileRes.map { savedFile ->
+                ResolvedStream(
+                    audioUrl = savedFile.toURI().toString(),
+                    source = StreamSource.SOUNDCLOUD,
+                    mimeType = if (parsed.isMp4) "audio/mp4" else "audio/mpeg"
+                )
+            }
+        }
 
         private val HITMO_HOSTS = listOf(
-            "https://rus.hitmotop.com",
-            "https://eu.hitmotop.com"
+            "https://eu.hitmotop.com",
+            "https://rus.hitmotop.com"
         )
 
         private val SAAVN_HOSTS = listOf(
@@ -1161,8 +1704,20 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             Regex("""track__fulltime[^>]*>\s*(\d{1,2}:\d{2})\s*<""", RegexOption.IGNORE_CASE)
         private val TOKEN_SPLIT_REGEX = Regex("""[\s\-_,./()\[\]&+]+""")
 
-        private val SC_SCRIPT_REGEX = Regex("""src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)"""")
-        private val SC_CLIENT_ID_REGEX = Regex("""client_id\s*:\s*"([a-zA-Z0-9_-]{20,40})"""")
+        private val SC_SCRIPT_REGEX = Regex("src=\"(https://a-v2\\.sndcdn\\.com/assets/[^\"]+\\.js)\"")
+        private val SC_CLIENT_ID_REGEX = Regex("client_id\\s*:\\s*\"([a-zA-Z0-9_-]{20,40})\"")
+        private val HLS_ENCRYPTED_KEY_REGEX =
+            Regex("""#EXT-X-KEY:[^\n]*METHOD=(?!NONE)""", RegexOption.IGNORE_CASE)
+        private val HLS_MAP_URI_REGEX =
+            Regex("#EXT-X-MAP:[^\\n]*URI=\"([^\"]+)\"", RegexOption.IGNORE_CASE)
+        private val HLS_MP4_EXT_REGEX =
+            Regex("""\.(?:m4s|mp4)(?:\?|$)""", RegexOption.IGNORE_CASE)
+        private val ALT_MIX_REGEX =
+            Regex("""\b(?:remix|rework|slowed|reverb|sped\s*up|nightcore|cover|mashup|blend|instrumental|minus|karaoke|8d|bootleg)\b|ремикс|замедл|минус|караоке""", RegexOption.IGNORE_CASE)
+        private val CENSORED_TAG_REGEX =
+            Regex("""\b(?:clean|censored|radio\s*edit)\b|без\s+мата|цензур""", RegexOption.IGNORE_CASE)
+        private val UNCENSORED_TAG_REGEX =
+            Regex("""\b(?:explicit|uncensored)\b|без\s+цензуры|оригинал""", RegexOption.IGNORE_CASE)
 
         fun isGeoBlockText(text: String): Boolean {
             val lower = text.lowercase()
@@ -1176,6 +1731,19 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                 lower.contains("ограничено в вашем регионе")
         }
 
+        private fun stripPunct(text: String): String = text
+            .lowercase()
+            .replace('ё', 'е')
+            .replace(Regex("""[^\p{L}\p{N}\s]+"""), " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+        private fun normFlex(text: String): String = text
+            .lowercase()
+            .replace('ё', 'е')
+            .replace('э', 'е')
+            .replace(Regex("""([а-яa-z])а([а-яa-z]*)$"""), "$1$2")
+
         fun scoreCandidate(
             candTitle: String,
             candArtist: String,
@@ -1183,25 +1751,31 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             targetTitle: String,
             cleanTitle: String,
             cleanArtist: String,
-            targetDurationMs: Long
+            targetDurationMs: Long,
+            preferUncensored: Boolean = true
         ): Int {
-            val originalLower = targetTitle.lowercase()
-            val cTitle = candTitle.lowercase()
-            val cArtist = candArtist.lowercase()
-            val tTitle = cleanTitle.lowercase()
-            val tArtist = cleanArtist.lowercase()
+            val originalLower = targetTitle.lowercase().replace('ё', 'е')
+            val cTitle = candTitle.lowercase().replace('ё', 'е')
+            val cArtist = candArtist.lowercase().replace('ё', 'е')
+            val tTitle = cleanTitle.lowercase().replace('ё', 'е')
+            val tArtist = cleanArtist.lowercase().replace('ё', 'е')
 
-            val isKnownArtist = tArtist.isNotBlank() &&
-                !tArtist.contains("неизвестный исполнитель") &&
-                !tArtist.contains("unknown")
+            val sTA = stripPunct(tArtist)
+            val sCA = stripPunct(cArtist)
+            val sCT = stripPunct(cTitle)
+
+            val isKnownArtist = sTA.isNotBlank() &&
+                !sTA.contains("неизвестный исполнитель") &&
+                !sTA.contains("unknown")
             if (isKnownArtist) {
-                val trTargetArtist = transliterateCyrillic(tArtist)
-                val trCandCombined = transliterateCyrillic("$cArtist $cTitle")
-                val artistTokens = trTargetArtist.split(TOKEN_SPLIT_REGEX).filter { it.length >= 2 }
-                val matchedArtistTokens = artistTokens.count { trCandCombined.contains(it) }
-                val directMatch = cArtist.contains(tArtist) ||
-                    tArtist.contains(cArtist) ||
-                    cTitle.contains(tArtist) ||
+                val trTargetArtist = transliterateCyrillic(sTA)
+                val trCandCombined = transliterateCyrillic("$sCA $sCT")
+                val artistTokens = trTargetArtist.split(Regex("""\s+""")).filter { it.length >= 2 }
+                val rawArtistTokens = sTA.split(Regex("""\s+""")).filter { it.length >= 2 }
+                val matchedArtistTokens = artistTokens.count { trCandCombined.contains(it) } +
+                    rawArtistTokens.count { "$sCA $sCT".contains(it) }
+                val directMatch = (sCA.isNotBlank() && (sCA.contains(sTA) || sTA.contains(sCA))) ||
+                    sCT.contains(sTA) ||
                     (trTargetArtist.length >= 2 && trCandCombined.contains(trTargetArtist))
                 if (!directMatch && matchedArtistTokens == 0) {
                     return -500
@@ -1209,16 +1783,25 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
             }
 
             var score = 100
+            if (sCT == stripPunct(tTitle)) score += 20
             val badKeywords = listOf("cover", "кавер", "karaoke", "караоке", "8d", "slowed", "nightcore", "sped up", "reverb", "минус", "minus", "ringtone", "рингтон")
             badKeywords.forEach { kw ->
                 if (cTitle.contains(kw) && !originalLower.contains(kw)) score -= 50
             }
-            if (Regex("\\b(?:clean|censored|radio\\s*edit)\\b|без\\s+мата|цензур").containsMatchIn(cTitle) &&
-                !Regex("\\b(?:clean|censored)\\b|без\\s+мата|цензур").containsMatchIn(originalLower)) {
-                score -= 40
+            if (ALT_MIX_REGEX.containsMatchIn(cTitle) && !ALT_MIX_REGEX.containsMatchIn(originalLower)) {
+                score -= 45
             }
-            if (Regex("\\b(?:explicit|uncensored)\\b|без\\s+цензуры|оригинал").containsMatchIn(cTitle)) {
-                score += 18
+            if (preferUncensored) {
+                if (CENSORED_TAG_REGEX.containsMatchIn(cTitle) && !CENSORED_TAG_REGEX.containsMatchIn(originalLower)) {
+                    score -= 40
+                }
+                if (UNCENSORED_TAG_REGEX.containsMatchIn(cTitle)) {
+                    score += 18
+                }
+            } else {
+                if (CENSORED_TAG_REGEX.containsMatchIn(cTitle)) {
+                    score += 12
+                }
             }
 
             if (targetDurationMs > 0L && candDurationMs > 0L) {
@@ -1231,16 +1814,25 @@ class MultiSourceAudioClient(httpClient: OkHttpClient) {
                 }
             }
 
-            val trCandTitle = transliterateCyrillic(cTitle)
+            val trCandTitle = transliterateCyrillic(sCT)
+            val cTFlex = normFlex(cTitle)
             val titleTokens = transliterateCyrillic(tTitle).split(TOKEN_SPLIT_REGEX).filter { it.length >= 2 }
+            val rawTitleTokens = tTitle.split(TOKEN_SPLIT_REGEX).filter { it.length >= 2 }
             if (titleTokens.isNotEmpty()) {
-                val matched = titleTokens.count { trCandTitle.contains(it) }
+                val matched = titleTokens.indices.count { idx ->
+                    val trTok = titleTokens[idx]
+                    val rawTok = rawTitleTokens.getOrNull(idx) ?: trTok
+                    trCandTitle.contains(trTok) ||
+                        cTitle.contains(rawTok) ||
+                        cTFlex.contains(normFlex(rawTok)) ||
+                        (rawTok.length >= 6 && cTitle.contains(rawTok.take((rawTok.length - 3).coerceAtLeast(5))))
+                }
                 score += (matched * 35) / titleTokens.size
                 if (matched == 0) score -= 45
             }
-            val artistTokens = transliterateCyrillic(tArtist).split(TOKEN_SPLIT_REGEX).filter { it.length >= 2 }
+            val artistTokens = transliterateCyrillic(sTA).split(Regex("""\s+""")).filter { it.length >= 2 }
             if (artistTokens.isNotEmpty()) {
-                val trCandCombined = transliterateCyrillic("$cArtist $cTitle")
+                val trCandCombined = transliterateCyrillic("$sCA $sCT")
                 val matched = artistTokens.count { trCandCombined.contains(it) }
                 score += (matched * 30) / artistTokens.size
             }

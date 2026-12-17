@@ -2,6 +2,9 @@ package com.example.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -31,6 +34,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Layers
@@ -40,6 +44,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -68,13 +73,16 @@ import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.QwstursApp
 import com.example.R
+import com.example.data.repository.TrackExportHelper
 import com.example.data.model.AnimationStyle
 import com.example.data.model.AppSettings
 import com.example.data.model.AudioQuality
@@ -141,15 +149,50 @@ fun SettingsScreen(
     onChangeCustomProxyUrl: (String) -> Unit,
     onToggleNotificationsPrompt: (Boolean) -> Unit,
     onTogglePreferUncensored: (Boolean) -> Unit = {},
+    onToggleUseYandexRotor: ((Boolean) -> Unit)? = null,
     onToggleYoutubeBypass: (Boolean) -> Unit = {},
     onReplaceCurrentUncensored: () -> Unit = {},
     onToggleSecretSettingsUnlocked: (Boolean) -> Unit = {},
     onToggleAirfryerMode: (Boolean) -> Unit = {},
     onToggleBlockMadkid: (Boolean) -> Unit = {},
     onToggleBlockPhonk: (Boolean) -> Unit = {},
+    onSetExportFolder: ((uri: String?, label: String) -> Unit)? = null,
     onClearCache: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showClearCacheDialog by remember { mutableStateOf(false) }
+
+    val applyExportFolder: (String?, String) -> Unit = { uri, label ->
+        if (onSetExportFolder != null) {
+            onSetExportFolder(uri, label)
+        } else {
+            scope.launch {
+                (context.applicationContext as? QwstursApp)?.repository?.settingsStore?.setExportFolder(uri, label)
+                val msg = if (uri.isNullOrBlank()) {
+                    "Папка экспорта сброшена (${TrackExportHelper.DEFAULT_PUBLIC_FOLDER_LABEL})"
+                } else {
+                    "Папка экспорта: $label"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val exportFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            val label = TrackExportHelper.formatTreeUriLabel(context, treeUri)
+            applyExportFolder(treeUri.toString(), label)
+        }
+    }
 
     val initialHue = remember(settings.customAccentHex) {
         val colorInt = settings.customAccentHex?.toInt()
@@ -1220,6 +1263,62 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted
                 )
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = HairlineWhite)
+                Spacer(modifier = Modifier.height(14.dp))
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Папка для экспорта (MP3 + обложка)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = TextPrimary
+                    )
+                    Text(
+                        text = settings.exportFolderLabel.ifBlank {
+                            "По умолчанию: ${TrackExportHelper.DEFAULT_PUBLIC_FOLDER_LABEL}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (!settings.exportFolderUri.isNullOrBlank()) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            TextSecondary
+                        },
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                val initial = settings.exportFolderUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                                exportFolderLauncher.launch(initial)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, HairlineWhite),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(42.dp)
+                                .testTag("settings_pick_export_folder")
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Выбрать папку", maxLines = 1)
+                        }
+                        if (!settings.exportFolderUri.isNullOrBlank()) {
+                            TextButton(
+                                onClick = { applyExportFolder(null, "") },
+                                modifier = Modifier
+                                    .height(42.dp)
+                                    .testTag("settings_reset_export_folder")
+                            ) {
+                                Text("Сбросить")
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1253,6 +1352,43 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Найти 18+ версию для текущего трека")
+                }
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Яндекс Ротор в Моей волне",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TextPrimary
+                        )
+                        Text(
+                            text = "Использовать серверный поток Яндекс.Музыки (может содержать 30-сек. превью и цензуру)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Switch(
+                        checked = settings.useYandexRotor,
+                        onCheckedChange = { enabled ->
+                            if (onToggleUseYandexRotor != null) {
+                                onToggleUseYandexRotor(enabled)
+                            } else {
+                                scope.launch {
+                                    (context.applicationContext as? QwstursApp)?.repository?.settingsStore?.setUseYandexRotor(enabled)
+                                    Toast.makeText(
+                                        context,
+                                        if (enabled) "Яндекс Ротор в Моей волне включён"
+                                        else "Яндекс Ротор отключён (чистая волна)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        },
+                        modifier = Modifier.testTag("settings_use_yandex_rotor")
+                    )
                 }
                 Spacer(modifier = Modifier.height(14.dp))
                 Row(

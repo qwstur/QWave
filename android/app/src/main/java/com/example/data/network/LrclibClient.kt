@@ -14,8 +14,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.ByteString.Companion.decodeBase64
 import okio.ByteString.Companion.toByteString
@@ -71,6 +73,16 @@ class LrclibClient(
                 }
             })
         }
+
+    internal suspend fun executeHttpPost(url: String, jsonBody: String, headers: Map<String, String> = emptyMap()): String? {
+        val builder = Request.Builder()
+            .url(url)
+            .header("User-Agent", DESKTOP_CHROME_UA)
+            .header("Content-Type", "application/json")
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        val req = builder.post(jsonBody.toRequestBody(JSON_MEDIA_TYPE)).build()
+        return executeHttpGet(req)
+    }
 
     suspend fun fetchLyrics(
         trackId: String,
@@ -140,10 +152,12 @@ class LrclibClient(
         val providers: List<suspend () -> LrcPayload?> = buildList {
             // 1. LRCLIB fast-race (returns immediately on first valid synced LRC!)
             add { fetchLrclibFastRace(cleanArtist, cleanTitle, album, durationSec) }
-            // 2. Yandex Music official synced LRC v2 + supplement fallback
+            // 2. Yandex Music official synced LRC v2 + supplement fallback (direct ID or metadata search)
             if (!yandexToken.isNullOrBlank() && !yandexTrackId.isNullOrBlank()) {
                 add { fetchYandexSyncedV2Lyrics(yandexToken, yandexTrackId) }
                 add { fetchYandexSupplementLyrics(yandexToken, yandexTrackId) }
+            } else if (!yandexToken.isNullOrBlank() && cleanTitle.isNotBlank()) {
+                add { fetchYandexLyricsBySearch(yandexToken, cleanArtist, cleanTitle, durationSec) }
             }
             // 3. NetEase Cloud Music (synced LRC, works in RU/CIS without VPN)
             add { fetchNetEaseLyrics(cleanArtist, cleanTitle, durationSec) }
@@ -623,6 +637,65 @@ class LrclibClient(
         )
     }.getOrNull()
 
+    private suspend fun fetchYandexLyricsBySearch(
+        token: String,
+        artist: String,
+        title: String,
+        durationSec: Int
+    ): LrcPayload? = withTimeoutOrNull(3_200L) {
+        runCatching {
+            val query = "$artist $title".trim()
+            if (query.isBlank()) return@runCatching null
+            val searchUrl = "https://api.music.yandex.net/search".toHttpUrl().newBuilder()
+                .addQueryParameter("text", query)
+                .addQueryParameter("type", "track")
+                .addQueryParameter("page", "0")
+                .build()
+            val req = Request.Builder()
+                .url(searchUrl)
+                .header("Authorization", "OAuth $token")
+                .header("Accept-Language", "ru")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .get()
+                .build()
+            val body = executeHttpGet(req) ?: return@runCatching null
+            val results = JSONObject(body)
+                .optJSONObject("result")
+                ?.optJSONObject("tracks")
+                ?.optJSONArray("results")
+                ?: return@runCatching null
+
+            var bestId: String? = null
+            var bestScore = 0
+            for (i in 0 until results.length().coerceAtMost(6)) {
+                val cand = results.optJSONObject(i) ?: continue
+                val id = cand.optString("id").takeIf { it.isNotBlank() } ?: continue
+                val artistsArr = cand.optJSONArray("artists")
+                val candArtist = buildList {
+                    if (artistsArr != null) {
+                        for (j in 0 until artistsArr.length()) {
+                            artistsArr.optJSONObject(j)?.optString("name")?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
+                        }
+                    }
+                }.joinToString(", ")
+                val candTitle = cand.optString("title")
+                var score = computeMatchScore(candArtist, candTitle, artist, title)
+                if (score < 40) continue
+                val candSec = (cand.optLong("durationMs", 0L) / 1000L).toInt()
+                if (durationSec > 0 && candSec > 0) {
+                    val diff = abs(candSec - durationSec)
+                    if (diff <= 6) score += 25 else if (diff > 20) score -= 30
+                }
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = id
+                }
+            }
+            val matchedId = bestId ?: return@runCatching null
+            fetchYandexSyncedV2Lyrics(token, matchedId) ?: fetchYandexSupplementLyrics(token, matchedId)
+        }.getOrNull()
+    }
+
     // -------------------------------------------------------------------------
     // Source 6: Genius Web Search + HTML Lyrics Container Extractor
     // -------------------------------------------------------------------------
@@ -901,30 +974,39 @@ class LrclibClient(
         val artist: String,
         val title: String,
         val matchedLine: String,
-        val source: String
+        val source: String,
+        val album: String = "",
+        val durationMs: Long = 0L,
+        val coverUrl: String? = null,
+        val youtubeVideoId: String? = null
     )
 
     /**
-     * Lyrics Shazam: searches Deezer, NetEase lyrics search (type=1006), Genius, and LRCLIB in parallel
-     * for a remembered phrase or approximate lyrics snippet.
+     * Lyrics Shazam: races Deezer, NetEase lyrics search (type=1006), YouTube/YT Music,
+     * LRCLIB, and Genius (optional fallback — may 403 behind Cloudflare) in parallel with
+     * strict per-source timeouts so broken/blocked Genius never stalls recognition.
      */
     suspend fun searchByLyricsSnippet(snippet: String): List<LyricSnippetCandidate> = withContext(Dispatchers.IO) {
         val cleanQuery = snippet.replace(Regex("""\s+"""), " ").trim()
         if (cleanQuery.length < 3) return@withContext emptyList()
 
         supervisorScope {
-            val deezerDeferred = async { searchDeezerSnippet(cleanQuery) }
-            val neteaseDeferred = async { searchNetEaseSnippet(cleanQuery) }
-            val geniusDeferred = async { searchGeniusSnippet(cleanQuery) }
-            val lrclibDeferred = async { searchLrclibSnippet(cleanQuery) }
+            val deezerDeferred = async { withTimeoutOrNull(3_500L) { searchDeezerSnippet(cleanQuery) }.orEmpty() }
+            val neteaseDeferred = async { withTimeoutOrNull(3_500L) { searchNetEaseSnippet(cleanQuery) }.orEmpty() }
+            val lrclibDeferred = async { withTimeoutOrNull(3_600L) { searchLrclibSnippet(cleanQuery) }.orEmpty() }
+            val youtubeDeferred = async { withTimeoutOrNull(3_800L) { searchYouTubeSnippet(cleanQuery) }.orEmpty() }
+            val geniusDeferred = async { withTimeoutOrNull(3_500L) { searchGeniusSnippet(cleanQuery) }.orEmpty() }
+
             val combined = (
                 deezerDeferred.await() +
                     neteaseDeferred.await() +
-                    geniusDeferred.await() +
-                    lrclibDeferred.await()
+                    lrclibDeferred.await() +
+                    youtubeDeferred.await() +
+                    geniusDeferred.await()
                 )
-            combined.distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
-                .take(12)
+            combined.distinctBy {
+                "${it.artist.lowercase().replace('ё', 'е').trim()}|${it.title.lowercase().replace('ё', 'е').trim()}"
+            }.take(12)
         }
     }
 
@@ -941,12 +1023,28 @@ class LrclibClient(
         val body = executeHttpGet(req) ?: return@runCatching emptyList()
         val data = JSONObject(body).optJSONArray("data") ?: return@runCatching emptyList()
         buildList {
-            for (i in 0 until data.length().coerceAtMost(8)) {
+            for (i in 0 until data.length().coerceAtMost(6)) {
                 val item = data.optJSONObject(i) ?: continue
                 val title = item.optString("title").trim()
                 val artist = item.optJSONObject("artist")?.optString("name")?.trim().orEmpty()
                 if (title.isBlank() || artist.isBlank()) continue
-                add(LyricSnippetCandidate(artist = artist, title = title, matchedLine = query, source = "Deezer"))
+                val albumObj = item.optJSONObject("album")
+                val album = albumObj?.optString("title")?.trim().orEmpty().ifBlank { "Deezer" }
+                val durationMs = item.optLong("duration", 0L) * 1000L
+                val coverUrl = albumObj?.optString("cover_xl")?.takeIf { it.startsWith("http") }
+                    ?: albumObj?.optString("cover_big")?.takeIf { it.startsWith("http") }
+                    ?: albumObj?.optString("cover_medium")?.takeIf { it.startsWith("http") }
+                add(
+                    LyricSnippetCandidate(
+                        artist = artist,
+                        title = title,
+                        matchedLine = query,
+                        source = "Deezer",
+                        album = album,
+                        durationMs = durationMs,
+                        coverUrl = coverUrl
+                    )
+                )
             }
         }
     }.getOrDefault(emptyList())
@@ -966,8 +1064,9 @@ class LrclibClient(
             .build()
         val body = executeHttpGet(req) ?: return@runCatching emptyList()
         val songs = JSONObject(body).optJSONObject("result")?.optJSONArray("songs") ?: return@runCatching emptyList()
+        val normNeedle = query.lowercase().replace('ё', 'е')
         buildList {
-            for (i in 0 until songs.length().coerceAtMost(6)) {
+            for (i in 0 until songs.length().coerceAtMost(5)) {
                 val song = songs.optJSONObject(i) ?: continue
                 val title = song.optString("name").trim()
                 val artistsArr = song.optJSONArray("artists")
@@ -979,32 +1078,147 @@ class LrclibClient(
                     }
                 }.joinToString(", ")
                 if (title.isBlank() || artist.isBlank()) continue
-                val lyricArr = song.optJSONObject("lyrics")?.optJSONArray("txt")
+
+                val lyricsObj = song.optJSONObject("lyrics")
+                val lyricArr = lyricsObj?.optJSONArray("txt")
                 var matchedLine = ""
                 if (lyricArr != null) {
                     for (j in 0 until lyricArr.length()) {
                         val ln = lyricArr.optString(j).trim()
-                        if (ln.contains(query, ignoreCase = true)) {
+                        if (ln.isNotBlank() && ln.lowercase().replace('ё', 'е').contains(normNeedle)) {
                             matchedLine = ln
                             break
                         }
                     }
+                    if (matchedLine.isBlank() && lyricArr.length() > 0) {
+                        matchedLine = lyricArr.optString(0).trim()
+                    }
+                } else {
+                    val rawTxt = lyricsObj?.optString("txt")?.takeIf { it.isNotBlank() && it != "null" }
+                    if (rawTxt != null) {
+                        matchedLine = rawTxt.lines()
+                            .map { it.trim() }
+                            .firstOrNull { it.lowercase().replace('ё', 'е').contains(normNeedle) }
+                            ?: rawTxt.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                    }
                 }
+
+                val albumObj = song.optJSONObject("album")
+                val album = albumObj?.optString("name")?.trim().orEmpty().ifBlank { "NetEase" }
+                val coverUrl = albumObj?.optString("picUrl")?.takeIf { it.startsWith("http") }
+                val durationMs = song.optLong("duration", 0L)
                 add(
                     LyricSnippetCandidate(
                         artist = artist,
                         title = title,
                         matchedLine = matchedLine.ifBlank { query },
-                        source = "NetEase"
+                        source = "NetEase",
+                        album = album,
+                        durationMs = durationMs,
+                        coverUrl = coverUrl
                     )
                 )
             }
         }
     }.getOrDefault(emptyList())
 
+    private suspend fun searchYouTubeSnippet(query: String): List<LyricSnippetCandidate> = runCatching {
+        val payload = JSONObject().apply {
+            put("query", query)
+            put(
+                "context",
+                JSONObject().put(
+                    "client",
+                    JSONObject().apply {
+                        put("clientName", "WEB")
+                        put("clientVersion", "2.20250310.01.00")
+                        put("hl", "ru")
+                        put("gl", "RU")
+                    }
+                )
+            )
+        }.toString()
+
+        val body = executeHttpPost(
+            url = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false",
+            jsonBody = payload
+        ) ?: return@runCatching emptyList()
+
+        val root = JSONObject(body)
+        val out = mutableListOf<LyricSnippetCandidate>()
+        val seenIds = mutableSetOf<String>()
+
+        fun extractRuns(obj: JSONObject?): String {
+            if (obj == null) return ""
+            val simple = obj.optString("simpleText")
+            if (simple.isNotBlank()) return simple.trim()
+            val runs = obj.optJSONArray("runs") ?: return ""
+            return buildString {
+                for (i in 0 until runs.length()) {
+                    append(runs.optJSONObject(i)?.optString("text").orEmpty())
+                }
+            }.trim()
+        }
+
+        fun walk(node: Any?) {
+            if (node == null || out.size >= 5) return
+            when (node) {
+                is JSONObject -> {
+                    val vr = node.optJSONObject("videoRenderer")
+                    if (vr != null) {
+                        val vid = vr.optString("videoId").trim()
+                        val rawTitle = extractRuns(vr.optJSONObject("title"))
+                        val channel = extractRuns(vr.optJSONObject("ownerText")).ifBlank { "YouTube" }
+                        if (vid.isNotBlank() && rawTitle.isNotBlank() && seenIds.add(vid)) {
+                            val cleaned = rawTitle.replace(Regex("""\s*\|.*$"""), "").trim()
+                            val sepMatch = YT_ARTIST_SEP_REGEX.find(cleaned)
+                            val artist = if (sepMatch != null) {
+                                cleaned.substring(0, sepMatch.range.first).trim().ifBlank { channel }
+                            } else {
+                                channel
+                            }
+                            val title = if (sepMatch != null) {
+                                cleaned.substring(sepMatch.range.last + 1)
+                                    .replace(YT_CLIP_NOISE_REGEX, "")
+                                    .trim()
+                                    .ifBlank { cleaned }
+                            } else {
+                                cleaned
+                            }
+                            out.add(
+                                LyricSnippetCandidate(
+                                    artist = artist,
+                                    title = title,
+                                    matchedLine = query,
+                                    source = "YouTube",
+                                    album = "YouTube",
+                                    coverUrl = "https://i.ytimg.com/vi/$vid/hqdefault.jpg",
+                                    youtubeVideoId = vid
+                                )
+                            )
+                        }
+                        if (out.size >= 5) return
+                    }
+                    val keys = node.keys()
+                    while (keys.hasNext() && out.size < 5) {
+                        walk(node.opt(keys.next()))
+                    }
+                }
+                is JSONArray -> {
+                    for (i in 0 until node.length()) {
+                        if (out.size >= 5) break
+                        walk(node.opt(i))
+                    }
+                }
+            }
+        }
+
+        walk(root)
+        out
+    }.getOrDefault(emptyList())
+
     private suspend fun searchGeniusSnippet(query: String): List<LyricSnippetCandidate> = runCatching {
         val url = "https://genius.com/api/search/multi".toHttpUrl().newBuilder()
-            .addQueryParameter("per_page", "6")
             .addQueryParameter("q", query)
             .build()
         val req = Request.Builder()
@@ -1025,7 +1239,7 @@ class LrclibClient(
                 val secType = sec.optString("type")
                 if (secType !in setOf("lyric", "top_hit", "song")) continue
                 val hits = sec.optJSONArray("hits") ?: continue
-                for (h in 0 until hits.length()) {
+                for (h in 0 until hits.length().coerceAtMost(6)) {
                     val hitObj = hits.optJSONObject(h) ?: continue
                     val res = hitObj.optJSONObject("result") ?: continue
                     val title = res.optString("title").trim()
@@ -1045,7 +1259,20 @@ class LrclibClient(
                     if (snippetLine.isBlank()) {
                         snippetLine = if (secType == "lyric") query else "$artist — $title"
                     }
-                    add(LyricSnippetCandidate(artist = artist, title = title, matchedLine = snippetLine, source = "Genius"))
+                    val album = res.optJSONObject("album")?.optString("name")?.trim().orEmpty().ifBlank { "Genius" }
+                    val coverUrl = res.optString("song_art_image_thumbnail_url")
+                        .takeIf { it.startsWith("http") }
+                        ?: res.optString("header_image_thumbnail_url").takeIf { it.startsWith("http") }
+                    add(
+                        LyricSnippetCandidate(
+                            artist = artist,
+                            title = title,
+                            matchedLine = snippetLine,
+                            source = "Genius",
+                            album = album,
+                            coverUrl = coverUrl
+                        )
+                    )
                 }
             }
         }
@@ -1062,6 +1289,7 @@ class LrclibClient(
             .build()
         val body = executeHttpGet(req) ?: return@runCatching emptyList()
         val arr = JSONArray(body)
+        val normNeedle = query.lowercase().replace('ё', 'е')
         val qTokens = tok(query)
         buildList {
             for (i in 0 until arr.length().coerceAtMost(8)) {
@@ -1073,18 +1301,35 @@ class LrclibClient(
                     ?: obj.optString("syncedLyrics").takeIf { it.isNotBlank() && it != "null" }
                         ?.replace(Regex("""\[[^\]]*]"""), "")
                     ?: ""
-                val matchedLine = plain.lines()
-                    .map { it.trim() }
-                    .firstOrNull { line ->
-                        line.isNotBlank() && qTokens.any { t -> line.lowercase().replace('ё', 'е').contains(t) }
+                val lines = plain.lines().map { it.trim() }.filter { it.isNotBlank() }
+                val matchedLine = lines.firstOrNull { it.lowercase().replace('ё', 'е').contains(normNeedle) }
+                    ?: lines.firstOrNull { ln ->
+                        val lower = ln.lowercase().replace('ё', 'е')
+                        qTokens.isNotEmpty() && qTokens.all { lower.contains(it) }
                     }
-                    ?: "$artist — $title"
-                add(LyricSnippetCandidate(artist = artist, title = title, matchedLine = matchedLine, source = "LRCLIB"))
+                    ?: lines.firstOrNull { ln ->
+                        val lower = ln.lowercase().replace('ё', 'е')
+                        qTokens.any { lower.contains(it) }
+                    }
+                    ?: query
+                val album = obj.optString("albumName").trim().ifBlank { "LRCLIB" }
+                val durationMs = (obj.optDouble("duration", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+                add(
+                    LyricSnippetCandidate(
+                        artist = artist,
+                        title = title,
+                        matchedLine = matchedLine,
+                        source = "LRCLIB",
+                        album = album,
+                        durationMs = durationMs
+                    )
+                )
             }
         }
     }.getOrDefault(emptyList())
 
     companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private const val LRCLIB_BASE_URL = "https://lrclib.net"
         private const val LRCLIB_USER_AGENT = "qwsturs-music/1.2 (https://qwsturs.music)"
         private const val DESKTOP_CHROME_UA =
@@ -1093,6 +1338,8 @@ class LrclibClient(
         private val NUMERIC_ENTITY_REGEX = Regex("""&#(?:x([0-9a-fA-F]+)|(\d+));""")
         private val YANDEX_PAYWALL_REGEX = Regex("""подключите\s+подписку|подписку\s+(?:на\s+)?плюс|чтобы\s+видеть\s+текст""", RegexOption.IGNORE_CASE)
         private val GENIUS_HEADER_REGEX = Regex("""^\s*\d+\s+Contributors?""", RegexOption.IGNORE_CASE)
+        private val YT_ARTIST_SEP_REGEX = Regex("""\s+[–—-]\s+""")
+        private val YT_CLIP_NOISE_REGEX = Regex("""\s*\([^)]*clip[^)]*\)""", RegexOption.IGNORE_CASE)
 
         fun isYandexPaywallText(text: String?): Boolean =
             !text.isNullOrBlank() && YANDEX_PAYWALL_REGEX.containsMatchIn(text)

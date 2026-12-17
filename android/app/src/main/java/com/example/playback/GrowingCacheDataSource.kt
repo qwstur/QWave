@@ -49,10 +49,12 @@ class GrowingCacheDataSource(
         readPosition = dataSpec.position.coerceAtLeast(0L)
 
         val totalKnown = synchronized(targetSession.lock) {
-            if (targetSession.isFinished && targetSession.failure == null) {
-                targetSession.completedFile?.length() ?: targetSession.bytesWritten
-            } else {
-                targetSession.expectedTotalBytes
+            targetSession.failure?.let { throw IOException("Stream download failed: ${it.message}", it) }
+            val doneFile = targetSession.completedFile?.takeIf { it.exists() }
+            when {
+                doneFile != null -> doneFile.length()
+                targetSession.isFinished -> targetSession.bytesWritten
+                else -> targetSession.expectedTotalBytes
             }
         }
 
@@ -73,48 +75,54 @@ class GrowingCacheDataSource(
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
         val activeSession = session ?: return C.RESULT_END_OF_INPUT
 
-        val waitDeadline = System.currentTimeMillis() + 12_000L
-        var availableBytes: Long
+        val waitDeadline = System.currentTimeMillis() + 20_000L
         while (true) {
+            var toRead = 0
+            var readCount = -1
             synchronized(activeSession.lock) {
                 activeSession.failure?.let { throw IOException("Stream download failed: ${it.message}", it) }
-                val knownWritten = activeSession.completedFile?.takeIf { it.exists() }?.length()
-                    ?: activeSession.bytesWritten
-                availableBytes = knownWritten - readPosition
+                val doneFile = activeSession.completedFile?.takeIf { it.exists() }
+                val knownWritten = doneFile?.length() ?: activeSession.bytesWritten
+                val availableBytes = knownWritten - readPosition
+
                 if (availableBytes > 0L) {
                     ensureRandomAccessFileLocked(activeSession)
-                    break
-                }
-                if (activeSession.isFinished) {
+                    toRead = buildReadSize(length, availableBytes, bytesRemaining)
+                    if (toRead <= 0) {
+                        return C.RESULT_END_OF_INPUT
+                    }
+                    val fileHandle = raf
+                    if (fileHandle != null) {
+                        fileHandle.seek(readPosition)
+                        readCount = fileHandle.read(buffer, offset, toRead)
+                    }
+                    if (readCount > 0) {
+                        readPosition += readCount
+                        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
+                            bytesRemaining = (bytesRemaining - readCount).coerceAtLeast(0L)
+                        }
+                    }
+                } else if (activeSession.isFinished) {
                     return C.RESULT_END_OF_INPUT
                 }
-                val remWait = waitDeadline - System.currentTimeMillis()
-                if (remWait <= 0L) {
-                    throw IOException("Timed out waiting for stream cache bytes at $readPosition")
+
+                if (readCount <= 0) {
+                    if (activeSession.isFinished && doneFile != null && readPosition >= doneFile.length()) {
+                        return C.RESULT_END_OF_INPUT
+                    }
+                    val remWait = waitDeadline - System.currentTimeMillis()
+                    if (remWait <= 0L) {
+                        throw IOException("Timed out waiting for stream cache bytes at $readPosition")
+                    }
+                    runCatching { activeSession.lock.wait(min(remWait, 30L)) }
                 }
-                runCatching { activeSession.lock.wait(min(remWait, 30L)) }
+            }
+
+            if (readCount > 0) {
+                bytesTransferred(readCount)
+                return readCount
             }
         }
-
-        val toRead = buildReadSize(length, availableBytes, bytesRemaining)
-        if (toRead <= 0) return C.RESULT_END_OF_INPUT
-
-        val readCount = synchronized(activeSession.lock) {
-            ensureRandomAccessFileLocked(activeSession)
-            val fileHandle = raf ?: return@synchronized -1
-            fileHandle.seek(readPosition)
-            fileHandle.read(buffer, offset, toRead)
-        }
-
-        if (readCount <= 0) {
-            return if (activeSession.isFinished) C.RESULT_END_OF_INPUT else 0
-        }
-        readPosition += readCount
-        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-            bytesRemaining = (bytesRemaining - readCount).coerceAtLeast(0L)
-        }
-        bytesTransferred(readCount)
-        return readCount
     }
 
     private fun buildReadSize(requested: Int, available: Long, remaining: Long): Int {
@@ -132,10 +140,16 @@ class GrowingCacheDataSource(
     }
 
     private fun ensureRandomAccessFileLocked(targetSession: ProgressiveStreamSession) {
-        val candidate = targetSession.completedFile?.takeIf { it.exists() } ?: targetSession.partFile
+        val done = targetSession.completedFile?.takeIf { it.exists() }
+        val candidate = done ?: targetSession.partFile
+        if (!candidate.exists()) {
+            // Preserve existing open fd during brief partFile -> completedFile rename window
+            return
+        }
         if (raf != null && openedFile == candidate) return
+        val newRaf = runCatching { RandomAccessFile(candidate, "r") }.getOrNull() ?: return
         runCatching { raf?.close() }
-        raf = if (candidate.exists()) RandomAccessFile(candidate, "r") else null
+        raf = newRaf
         openedFile = candidate
     }
 

@@ -425,29 +425,23 @@ async function startMyWave(overridePlaylistId = undefined) {
     const fallbackTracks = [...state.likedTracks, ...state.chartTracks, ...state.localTracks];
     const waveFeedback = await window.qwsturs.getWaveFeedback().catch(() => ({}));
 
-    let rotorPromise = null;
-    if (!state.settings.offlineModeOnly && state.session?.isYandexConnected) {
-      const seeds = [];
-      if (sourcePl && sourcePl.yandexKind && sourcePl.yandexOwnerUid) {
-        seeds.push(`playlist:${sourcePl.yandexOwnerUid}_${sourcePl.yandexKind}`);
-      } else {
-        seeds.push('user:onyourwave');
-      }
-      rotorPromise = window.qwsturs.createWaveSession({
-        seeds,
-        mood: waveCfg.mood || 'default',
-        novelty: waveCfg.novelty || 'balanced',
-        language: waveCfg.language || 'all'
-      }).then((sess) => {
-        const hasTracks = Array.isArray(sess?.tracks) && sess.tracks.length > 0;
-        state.rotorSessionId = hasTracks ? (sess?.radioSessionId || null) : null;
-        state.rotorBatchId = hasTracks ? (sess?.batchId || null) : null;
-        return sess;
-      }).catch(() => null);
-    } else {
-      state.rotorSessionId = null;
-      state.rotorBatchId = null;
-    }
+    state.rotorSessionId = null;
+    state.rotorBatchId = null;
+
+    const useYandexRotor = !!state.settings.useYandexRotor && !state.settings.offlineModeOnly;
+    const rotorPromise = useYandexRotor
+      ? window.qwsturs.createWaveSession({
+          mood: waveCfg.mood || 'default',
+          novelty: waveCfg.novelty || 'balanced',
+          language: waveCfg.language || 'all'
+        }).then((res) => {
+          if (res?.radioSessionId) {
+            state.rotorSessionId = res.radioSessionId;
+            state.rotorBatchId = res.batchId || null;
+          }
+          return Array.isArray(res?.tracks) ? res.tracks : [];
+        }).catch(() => [])
+      : null;
 
     const safeWaveSeeds = (seedTracks.length ? seedTracks : fallbackTracks).filter(t =>
       !(state.settings.blockMadkidEnabled && isBlockedMadkidTrack(t)) &&
@@ -459,6 +453,8 @@ async function startMyWave(overridePlaylistId = undefined) {
           mood: waveCfg.mood || 'default',
           novelty: waveCfg.novelty || 'balanced',
           language: waveCfg.language || 'all',
+          blockMadkidEnabled: !!state.settings.blockMadkidEnabled,
+          blockPhonkEnabled: !!state.settings.blockPhonkEnabled,
           limit: 36
         }).catch(() => [])
       : null;
@@ -484,13 +480,6 @@ async function startMyWave(overridePlaylistId = undefined) {
       state.isWaveMode = true;
       state.isBuildingWave = false;
       if (state.view === 'home') renderCurrentView(false);
-      if (state.rotorSessionId) {
-        window.qwsturs.sendWaveFeedback({
-          radioSessionId: state.rotorSessionId,
-          eventType: 'radioStarted',
-          batchId: state.rotorBatchId
-        }).catch(() => {});
-      }
       showToast(sourcePl ? `Волна по «${sourcePl.title}»` : `Моя волна · ${moodObj.label}`);
       playQueue(initialWave, 0, true, true).catch(() => {});
     };
@@ -522,13 +511,6 @@ async function startMyWave(overridePlaylistId = undefined) {
         return;
       }
       state.isWaveMode = true;
-      if (state.rotorSessionId) {
-        window.qwsturs.sendWaveFeedback({
-          radioSessionId: state.rotorSessionId,
-          eventType: 'radioStarted',
-          batchId: state.rotorBatchId
-        }).catch(() => {});
-      }
       showToast(sourcePl ? `Волна по «${sourcePl.title}»` : `Моя волна · ${moodObj.label}`);
       await playQueue(trailingOrFull, 0, true, true);
     } else if (trailingOrFull.length && state.isWaveMode) {
@@ -565,18 +547,16 @@ async function maybeExtendWaveQueue() {
     const excludeIds = new Set(state.queue.map(t => t.id));
     const waveFeedback = await window.qwsturs.getWaveFeedback().catch(() => ({}));
     let rotorMore = [];
-    if (!state.settings.offlineModeOnly && state.rotorSessionId) {
-      const nextBatch = await window.qwsturs.fetchWaveSessionTracks({
+    if (state.settings.useYandexRotor && state.rotorSessionId && !state.settings.offlineModeOnly) {
+      const rRes = await window.qwsturs.fetchWaveSessionTracks({
         radioSessionId: state.rotorSessionId,
-        queueTrackIds: state.queue.map(t => t.yandexId || t.id)
+        batchId: state.rotorBatchId
       }).catch(() => null);
-      if (nextBatch?.tracks?.length) {
-        rotorMore = nextBatch.tracks;
-        if (nextBatch.batchId) state.rotorBatchId = nextBatch.batchId;
-      }
+      if (rRes?.batchId) state.rotorBatchId = rRes.batchId;
+      if (Array.isArray(rRes?.tracks)) rotorMore = rRes.tracks;
     }
     let smartRadioMore = [];
-    if (!state.settings.offlineModeOnly && !rotorMore.length) {
+    if (!state.settings.offlineModeOnly) {
       const radioSeeds = [...state.queue.slice(-4), ...seedTracks].filter(t =>
         !(state.settings.blockMadkidEnabled && isBlockedMadkidTrack(t)) &&
         !(state.settings.blockPhonkEnabled && isBlockedPhonkTrack(t))
@@ -586,6 +566,8 @@ async function maybeExtendWaveQueue() {
         mood: waveCfg.mood || 'default',
         novelty: waveCfg.novelty || 'balanced',
         language: waveCfg.language || 'all',
+        blockMadkidEnabled: !!state.settings.blockMadkidEnabled,
+        blockPhonkEnabled: !!state.settings.blockPhonkEnabled,
         limit: 24
       }).catch(() => []);
     }
@@ -746,7 +728,7 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
 
   try {
     const excludeSources = state.failedSourcesForCurrent ? [...state.failedSourcesForCurrent] : [];
-    const resolved = await window.qwsturs.resolveStream(track, { excludeSources, waitForComplete: false });
+    const resolved = await window.qwsturs.resolveStream(track, { excludeSources });
     if (getCurrentTrack()?.id !== track.id || attemptId !== state.playAttemptId) return;
 
     const isNativeYtTrack = track.source === 'INNERTUBE' || track.source === 'PIPED' || track.source === 'YTDLP' || String(track.id || '').startsWith('yt_');
@@ -786,15 +768,6 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
     }
     syncActiveLyricLine();
 
-    if (state.isWaveMode && state.rotorSessionId && track.yandexId) {
-      window.qwsturs.sendWaveFeedback({
-        radioSessionId: state.rotorSessionId,
-        eventType: 'trackStarted',
-        trackId: track.yandexId,
-        batchId: state.rotorBatchId
-      }).catch(() => {});
-    }
-
     window.qwsturs.markPlayed(track).catch(() => {});
     window.qwsturs.notifyTrackChanged(track).catch(() => {});
     syncTrayState();
@@ -833,26 +806,8 @@ function playNextTrack(useCrossfade = true, { fromWatchdog = false, isAutoCrossf
   if (state.isWaveMode && departing && !fromWatchdog) {
     if (state.currentTimeMs >= 500 && state.currentTimeMs <= 22_000) {
       window.qwsturs.recordWaveFeedback(departing, 'skip', state.currentTimeMs).catch(() => {});
-      if (state.rotorSessionId && departing.yandexId) {
-        window.qwsturs.sendWaveFeedback({
-          radioSessionId: state.rotorSessionId,
-          eventType: 'skip',
-          trackId: departing.yandexId,
-          totalPlayedSeconds: state.currentTimeMs / 1000,
-          batchId: state.rotorBatchId
-        }).catch(() => {});
-      }
     } else if (state.durationMs > 0 && state.currentTimeMs >= state.durationMs * 0.7) {
       window.qwsturs.recordWaveFeedback(departing, 'complete', state.currentTimeMs).catch(() => {});
-      if (state.rotorSessionId && departing.yandexId) {
-        window.qwsturs.sendWaveFeedback({
-          radioSessionId: state.rotorSessionId,
-          eventType: 'trackFinished',
-          trackId: departing.yandexId,
-          totalPlayedSeconds: state.currentTimeMs / 1000,
-          batchId: state.rotorBatchId
-        }).catch(() => {});
-      }
     }
   }
   if (!fromWatchdog) state.consecutiveStallSkips = 0;

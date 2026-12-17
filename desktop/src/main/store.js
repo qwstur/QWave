@@ -46,6 +46,7 @@ const DEFAULT_SETTINGS = {
   },
   audioQuality: 'HIGH',
   preferUncensored: true,
+  useYandexRotor: false,
   youtubeBypassEnabled: true,
   proxyMode: 'direct', // direct | auto | custom
   proxyUrl: 'http://127.0.0.1:7890',

@@ -558,13 +558,20 @@ private fun QwstursRoot(viewModel: MainViewModel = viewModel()) {
                                         onStartWaveFromPlaylist = viewModel::startWaveFromPlaylist,
                                         onResetWaveTuning = viewModel::resetWaveTuning,
                                         onPlayMix = viewModel::playHomeMix,
-                                        onRefreshChart = { viewModel.loadHomeChart(forceRefresh = true) },
+                                        onRefreshChart = { viewModel.loadHomeContent(forceRefresh = true) },
                                         onPlayTracks = viewModel::playTracks,
                                         onPlayArtistRadio = viewModel::playArtistRadio,
                                         onOpenArtist = openArtistOrShowPicker,
                                         onToggleLike = viewModel::toggleLikeTrack,
                                         onMoreTrack = { actionSheetTrack = it },
-                                        onOpenCloudSync = { isCloudSyncOpen = true }
+                                        onOpenCloudSync = { isCloudSyncOpen = true },
+                                        likedTracks = likedTracks,
+                                        onResolveMixTracks = viewModel::resolveHomeMixTracks,
+                                        onOpenPlaylist = { pl ->
+                                            viewModel.openPlaylist(pl.id)
+                                            currentTab = MainTab.LIBRARY
+                                        },
+                                        onPlayShuffled = viewModel::playShuffled
                                     )
                                     MainTab.LIBRARY -> LibraryScreen(
                                         session = session,
@@ -627,7 +634,9 @@ private fun QwstursRoot(viewModel: MainViewModel = viewModel()) {
                                         onDeleteTrackDownload = viewModel::removeDownload,
                                         onClearNonAudioCache = viewModel::clearImageAndLyricsCache,
                                         onClearAllDownloads = viewModel::clearAllCache,
-                                        onMoreTrack = { actionSheetTrack = it }
+                                        onMoreTrack = { actionSheetTrack = it },
+                                        exportFolderLabel = settings.exportFolderLabel,
+                                        onExportTrack = viewModel::exportTrack
                                     )
                                     MainTab.SETTINGS -> SettingsScreen(
                                         session = session,
@@ -663,8 +672,10 @@ private fun QwstursRoot(viewModel: MainViewModel = viewModel()) {
                                         onChangeCustomProxyUrl = viewModel::setCustomProxyUrl,
                                         onToggleNotificationsPrompt = viewModel::setPromptSystemNotifications,
                                         onTogglePreferUncensored = viewModel::setPreferUncensored,
+                                        onToggleUseYandexRotor = viewModel::setUseYandexRotor,
                                         onToggleYoutubeBypass = viewModel::setYoutubeBypassEnabled,
                                         onReplaceCurrentUncensored = viewModel::replaceCurrentTrackUncensored,
+                                        onSetExportFolder = viewModel::setExportFolder,
                                         onToggleSecretSettingsUnlocked = viewModel::setSecretSettingsUnlocked,
                                         onToggleAirfryerMode = viewModel::setAirfryerModeEnabled,
                                         onToggleBlockMadkid = viewModel::setBlockMadkidEnabled,
@@ -785,6 +796,7 @@ private fun QwstursRoot(viewModel: MainViewModel = viewModel()) {
                     onCyclePlaybackSpeed = viewModel::cyclePlaybackSpeed,
                     onToggleLike = viewModel.playbackManager::toggleLikeCurrentTrack,
                     onDownloadTrack = viewModel::downloadTrack,
+                    onExportTrack = viewModel::exportTrack,
                     onRetryPlayback = viewModel.playbackManager::retryCurrentTrack,
                     onRefreshLyrics = viewModel.playbackManager::refreshLyricsForCurrentTrack,
                     onJumpToQueueIndex = viewModel.playbackManager::jumpToQueueIndex,

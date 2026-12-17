@@ -1022,6 +1022,16 @@ export function renderSettingsView(state) {
         </div>
         <div class="setting-row">
           <div>
+            <label for="setting-use-yandex-rotor" class="setting-label">Яндекс Ротор в Моей волне</label>
+            <div class="setting-desc">Использовать серверный поток Яндекс.Музыки (может содержать 30-сек. превью и цензуру)</div>
+          </div>
+          <label class="switch">
+            <input id="setting-use-yandex-rotor" type="checkbox" data-setting="useYandexRotor" ${s.useYandexRotor ? 'checked' : ''} />
+            <span class="switch-track"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
             <label for="setting-yt-bypass" class="setting-label">Обход YouTube без VPN (DoH + TLS-фрагментация)</label>
             <div class="setting-desc">Встроенный локальный прокси с DoH 1.1.1.1 и дроблением TLS ClientHello для YouTube-треков без VPN</div>
           </div>

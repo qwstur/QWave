@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +22,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,22 +42,33 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,6 +91,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.QwstursApp
 import com.example.R
 import com.example.data.model.ArtistSpotlight
 import com.example.data.model.DownloadTaskState
@@ -89,11 +104,15 @@ import com.example.data.model.WaveActivity
 import com.example.data.model.WaveCharacter
 import com.example.data.model.WaveMood
 import com.example.data.model.WaveTuning
+import com.example.data.repository.HomeMixResolver
+import com.example.data.repository.ResolvedMixResult
 import com.example.playback.PlaybackUiState
 import com.example.ui.components.OpticalPlayButton
 import com.example.ui.components.PlayingBarsIndicator
+import com.example.ui.components.PlaylistArtworkThumb
 import com.example.ui.components.ShimmerTrackSkeleton
 import com.example.ui.components.TrackCoverImage
+import com.example.ui.components.TrackRowItem
 import com.example.ui.components.UnavailableTrackBadge
 import com.example.ui.components.formatDuration
 import com.example.ui.theme.ErrorContainerDark
@@ -113,6 +132,7 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.viewmodel.HomeUiState
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -149,8 +169,189 @@ fun HomeScreen(
     onOpenArtist: (String) -> Unit = onPlayArtistRadio,
     onToggleLike: (Track) -> Unit,
     onMoreTrack: (Track) -> Unit,
-    onOpenCloudSync: () -> Unit
+    onOpenCloudSync: () -> Unit,
+    likedTracks: List<Track> = emptyList(),
+    onResolveMixTracks: (suspend (HomeMixCard) -> Result<List<Track>>)? = null,
+    onOpenPlaylist: ((Playlist) -> Unit)? = null,
+    onPlayShuffled: (List<Track>) -> Unit = { tracks -> if (tracks.isNotEmpty()) onPlayTracks(tracks.shuffled(), 0) }
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val app = remember(context) { context.applicationContext as? QwstursApp }
+
+    val resolvedMixCache = remember { mutableStateMapOf<String, ResolvedMixResult>() }
+    var quickLoadingMixId by remember { mutableStateOf<String?>(null) }
+    var activeSheetMix by remember { mutableStateOf<HomeMixCard?>(null) }
+    var activeSheetTracks by remember { mutableStateOf<List<Track>>(emptyList()) }
+    var activeSheetSourceLabel by remember { mutableStateOf<String?>(null) }
+    var isSheetLoading by remember { mutableStateOf(false) }
+    var sheetError by remember { mutableStateOf<String?>(null) }
+
+    val displayMixes = remember(homeState.mixes, playlists, recentTracks, likedTracks) {
+        HomeMixResolver.ensureEssentialMixes(
+            existing = homeState.mixes,
+            playlists = playlists,
+            recentTracks = recentTracks,
+            likedTracks = likedTracks
+        )
+    }
+
+    val playlistsForYou = remember(playlists) {
+        playlists.filterNot { it.isLikedCollection }
+    }
+
+    suspend fun resolveMixWithFallback(mix: HomeMixCard, forceRefresh: Boolean = false): Result<ResolvedMixResult> {
+        if (!forceRefresh) {
+            resolvedMixCache[mix.id]?.let { cached ->
+                if (cached.tracks.isNotEmpty()) return Result.success(cached)
+            }
+        }
+
+        val repo = app?.repository
+        if (mix.id.startsWith("pl_") && repo != null) {
+            val playlistId = mix.id.removePrefix("pl_")
+            val localPlaylistTracks = runCatching { repo.getPlaylistTracksOnce(playlistId) }.getOrDefault(emptyList())
+            if (localPlaylistTracks.isNotEmpty()) {
+                val res = ResolvedMixResult(
+                    mix = mix,
+                    tracks = localPlaylistTracks,
+                    sourceLabel = if (mix.queryHint.contains("YANDEX", ignoreCase = true)) "Яндекс Музыка" else "Плейлист",
+                    isFallback = false
+                )
+                resolvedMixCache[mix.id] = res
+                return Result.success(res)
+            }
+        }
+
+        val primaryResult = when {
+            onResolveMixTracks != null -> runCatching { onResolveMixTracks(mix) }.getOrNull()
+            repo != null -> runCatching { repo.loadMixTracks(mix) }.getOrNull()
+            else -> null
+        }
+        val primaryTracks = primaryResult?.getOrNull().orEmpty()
+        if (primaryTracks.isNotEmpty()) {
+            val res = ResolvedMixResult(
+                mix = mix,
+                tracks = primaryTracks,
+                sourceLabel = if (session.isYandexConnected && !offlineModeOnly) "Яндекс · Подборка" else "Персональный микс",
+                isFallback = false
+            )
+            resolvedMixCache[mix.id] = res
+            return Result.success(res)
+        }
+
+        val okHttp = app?.okHttpClient
+        if (okHttp != null) {
+            val fallbackRes = HomeMixResolver.resolveQuickFallbackMixTracks(
+                mix = mix,
+                httpClient = okHttp,
+                likedTracks = likedTracks,
+                recentTracks = recentTracks,
+                chartTracks = homeState.chartTracks,
+                offlineModeOnly = offlineModeOnly,
+                isOnline = isOnline
+            )
+            fallbackRes.onSuccess { resolved ->
+                if (resolved.tracks.isNotEmpty()) {
+                    resolvedMixCache[mix.id] = resolved
+                }
+            }
+            return fallbackRes
+        }
+
+        val offlineFallback = (homeState.chartTracks + likedTracks + recentTracks)
+            .distinctBy { "${it.artist.lowercase().trim()}|${it.title.lowercase().trim()}" }
+        return if (offlineFallback.isNotEmpty()) {
+            val res = ResolvedMixResult(
+                mix = mix,
+                tracks = offlineFallback.take(25),
+                sourceLabel = "Из медиатеки",
+                isFallback = true
+            )
+            resolvedMixCache[mix.id] = res
+            Result.success(res)
+        } else {
+            Result.failure(
+                primaryResult?.exceptionOrNull()
+                    ?: IllegalStateException("Не удалось загрузить «${mix.title}». Проверьте подключение к сети.")
+            )
+        }
+    }
+
+    fun openMixSheet(mix: HomeMixCard, forceRefresh: Boolean = false) {
+        activeSheetMix = mix
+        sheetError = null
+        val cached = if (!forceRefresh) resolvedMixCache[mix.id] else null
+        if (cached != null && cached.tracks.isNotEmpty()) {
+            activeSheetTracks = cached.tracks
+            activeSheetSourceLabel = cached.sourceLabel
+            isSheetLoading = false
+            return
+        }
+        activeSheetTracks = emptyList()
+        activeSheetSourceLabel = null
+        isSheetLoading = true
+        coroutineScope.launch {
+            resolveMixWithFallback(mix, forceRefresh = forceRefresh)
+                .onSuccess { resolved ->
+                    if (activeSheetMix?.id == mix.id) {
+                        activeSheetTracks = resolved.tracks
+                        activeSheetSourceLabel = resolved.sourceLabel
+                        isSheetLoading = false
+                        sheetError = if (resolved.tracks.isEmpty()) "В подборке пока нет треков" else null
+                    }
+                }
+                .onFailure { err ->
+                    if (activeSheetMix?.id == mix.id) {
+                        isSheetLoading = false
+                        sheetError = err.message ?: "Не удалось загрузить подборку «${mix.title}»"
+                    }
+                }
+        }
+    }
+
+    fun quickPlayMix(mix: HomeMixCard) {
+        val cached = resolvedMixCache[mix.id]
+        if (cached != null && cached.tracks.isNotEmpty()) {
+            onPlayTracks(cached.tracks, 0)
+            return
+        }
+        if (app == null && onResolveMixTracks == null) {
+            onPlayMix(mix)
+            return
+        }
+        quickLoadingMixId = mix.id
+        coroutineScope.launch {
+            resolveMixWithFallback(mix)
+                .onSuccess { resolved ->
+                    quickLoadingMixId = null
+                    if (resolved.tracks.isNotEmpty()) {
+                        onPlayTracks(resolved.tracks, 0)
+                    } else {
+                        openMixSheet(mix)
+                    }
+                }
+                .onFailure {
+                    quickLoadingMixId = null
+                    openMixSheet(mix)
+                }
+        }
+    }
+
+    fun playlistToMixCard(pl: Playlist, index: Int): HomeMixCard {
+        val palette = listOf(0xFFE5A037L, 0xFF6B8CE6L, 0xFF3DA5A8L, 0xFFE26D5AL, 0xFFA779E9L)
+        return HomeMixCard(
+            id = "pl_${pl.id}",
+            title = pl.title,
+            subtitle = pl.description.ifBlank {
+                if (pl.trackCount > 0) "${pl.trackCount} треков" else "Персональный плейлист"
+            },
+            queryHint = "${pl.sourceService} ${pl.title}",
+            accentHex = pl.customAccentHex ?: palette[index % palette.size],
+            coverUrl = pl.coverUrl
+        )
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(
             top = 10.dp,
@@ -245,24 +446,55 @@ fun HomeScreen(
             )
         }
 
-        // 3. "Для вас" — Personal Daily Mixes Carousel
+        // 3. "Для вас" — Personal Daily Mixes Carousel ("Плейлист дня", "Премьеры", "Чарт", "Поток по настроению")
         item(key = "for_you_section") {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionHeaderRow(
                     title = "Для вас",
-                    subtitle = "Миксы дня и персональные подборки"
+                    subtitle = "Плейлист дня, премьеры и персональные подборки"
                 )
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier.testTag("home_mixes_row")
                 ) {
-                    items(homeState.mixes, key = { it.id }) { mix ->
+                    items(displayMixes, key = { it.id }) { mix ->
                         MixEditorialCard(
                             mix = mix,
-                            isLoading = homeState.loadingMixId == mix.id,
-                            onClick = { onPlayMix(mix) }
+                            isLoading = homeState.loadingMixId == mix.id || quickLoadingMixId == mix.id,
+                            onClick = { openMixSheet(mix) },
+                            onPlayClick = { quickPlayMix(mix) }
                         )
+                    }
+                }
+            }
+        }
+
+        // 3b. "Плейлисты для вас" — Synced/Local Playlists + Curated Fallback Shelves
+        if (playlistsForYou.isNotEmpty()) {
+            item(key = "playlists_for_you_section") {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeaderRow(
+                        title = "Плейлисты для вас",
+                        subtitle = if (session.isYandexConnected) "Ваши плейлисты и синхронизированные подборки" else "Подборки из вашей коллекции"
+                    )
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.testTag("home_playlists_for_you_row")
+                    ) {
+                        itemsIndexed(playlistsForYou.take(12), key = { _, pl -> "home_pl_${pl.id}" }) { index, pl ->
+                            val asMix = playlistToMixCard(pl, index)
+                            PlaylistForYouCard(
+                                playlist = pl,
+                                isLoading = quickLoadingMixId == asMix.id,
+                                onClick = {
+                                    if (onOpenPlaylist != null) onOpenPlaylist(pl)
+                                    else openMixSheet(asMix)
+                                },
+                                onPlayClick = { quickPlayMix(asMix) }
+                            )
+                        }
                     }
                 }
             }
@@ -313,6 +545,36 @@ fun HomeScreen(
                     ) {
                         Text(
                             text = if (!isOnline) "Нет сети — чарт обновится при подключении" else homeState.chartError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Button(
+                            onClick = onRefreshChart,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.testTag("home_chart_retry")
+                        ) {
+                            Text("Обновить", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+            homeState.chartTracks.isEmpty() -> {
+                item(key = "chart_empty") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(GraphiteSurface)
+                            .border(1.dp, HairlineWhite, RoundedCornerShape(16.dp))
+                            .padding(14.dp)
+                    ) {
+                        Text(
+                            text = "Чарт загружается или временно пуст",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary,
                             modifier = Modifier.weight(1f)
@@ -435,6 +697,35 @@ fun HomeScreen(
                 }
             }
         }
+    }
+
+    activeSheetMix?.let { sheetMix ->
+        MixPlaylistSheet(
+            mix = sheetMix,
+            tracks = activeSheetTracks,
+            sourceLabel = activeSheetSourceLabel,
+            isLoading = isSheetLoading,
+            error = sheetError,
+            playback = playback,
+            downloads = downloads,
+            onDismiss = { activeSheetMix = null },
+            onRetry = { openMixSheet(sheetMix, forceRefresh = true) },
+            onPlayAll = {
+                if (activeSheetTracks.isNotEmpty()) {
+                    onPlayTracks(activeSheetTracks, 0)
+                }
+            },
+            onShuffle = {
+                if (activeSheetTracks.isNotEmpty()) {
+                    onPlayShuffled(activeSheetTracks)
+                }
+            },
+            onTrackClick = { idx ->
+                onPlayTracks(activeSheetTracks, idx)
+            },
+            onToggleLike = onToggleLike,
+            onMoreTrack = onMoreTrack
+        )
     }
 }
 
@@ -809,15 +1100,20 @@ private fun WaveTuningPill(
 private fun MixEditorialCard(
     mix: HomeMixCard,
     isLoading: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onPlayClick: () -> Unit
 ) {
     val accent = Color(mix.accentHex)
     val icon: ImageVector = when (mix.id) {
-        "mix_day" -> Icons.Rounded.WbSunny
-        "mix_likes" -> Icons.Rounded.Favorite
-        "mix_night" -> Icons.Rounded.NightsStay
-        "mix_focus" -> Icons.Rounded.Headphones
-        "mix_energy" -> Icons.Rounded.Bolt
+        HomeMixResolver.MIX_DAY_ID -> Icons.Rounded.WbSunny
+        HomeMixResolver.MIX_FOR_YOU_ID -> Icons.Rounded.QueueMusic
+        HomeMixResolver.MIX_PREMIERES_ID -> Icons.Rounded.Star
+        HomeMixResolver.MIX_CHART_ID -> Icons.Rounded.GraphicEq
+        HomeMixResolver.MIX_MOOD_FLOW_ID -> Icons.Rounded.MusicNote
+        HomeMixResolver.MIX_LIKES_ID -> Icons.Rounded.Favorite
+        HomeMixResolver.MIX_NIGHT_ID -> Icons.Rounded.NightsStay
+        HomeMixResolver.MIX_FOCUS_ID -> Icons.Rounded.Headphones
+        HomeMixResolver.MIX_ENERGY_ID -> Icons.Rounded.Bolt
         else -> Icons.Rounded.AutoAwesome
     }
     val shape = RoundedCornerShape(20.dp)
@@ -868,7 +1164,14 @@ private fun MixEditorialCard(
                         .background(accent.copy(alpha = 0.22f))
                         .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                 ) {
-                    if (isLoading) {
+                    if (!mix.coverUrl.isNullOrBlank() && !isLoading) {
+                        TrackCoverImage(
+                            coverUrl = mix.coverUrl,
+                            contentDescription = mix.title,
+                            cornerRadius = 11.dp,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (isLoading) {
                         CircularProgressIndicator(
                             color = accent,
                             strokeWidth = 2.dp,
@@ -887,10 +1190,12 @@ private fun MixEditorialCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
-                        .background(GraphiteBg.copy(alpha = 0.55f))
+                        .background(GraphiteBg.copy(alpha = 0.62f))
                         .border(1.dp, HairlineWhite, CircleShape)
+                        .clickable(onClick = onPlayClick)
+                        .testTag("home_mix_play_${mix.id}")
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.PlayArrow,
@@ -917,6 +1222,292 @@ private fun MixEditorialCard(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaylistForYouCard(
+    playlist: Playlist,
+    isLoading: Boolean,
+    onClick: () -> Unit,
+    onPlayClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(18.dp)
+    Box(
+        modifier = Modifier
+            .width(154.dp)
+            .clip(shape)
+            .background(GraphiteSurface)
+            .border(1.dp, HairlineWhite, shape)
+            .clickable(onClick = onClick)
+            .padding(11.dp)
+            .testTag("home_playlist_${playlist.id}")
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            Box(contentAlignment = Alignment.BottomEnd) {
+                PlaylistArtworkThumb(
+                    playlist = playlist,
+                    cornerRadius = 12.dp,
+                    iconSize = 32.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(126.dp)
+                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .padding(7.dp)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(GraphiteBg.copy(alpha = 0.86f))
+                        .border(1.dp, HairlineWhite, CircleShape)
+                        .clickable(onClick = onPlayClick)
+                        .testTag("home_playlist_play_${playlist.id}")
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            color = MaterialTheme.colorScheme.primary,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Включить ${playlist.title}",
+                            tint = TextPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+            Column {
+                Text(
+                    text = playlist.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = when {
+                        playlist.trackCount > 0 -> "${playlist.trackCount} треков"
+                        playlist.isYandex -> "Яндекс Музыка"
+                        else -> "Плейлист"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MixPlaylistSheet(
+    mix: HomeMixCard,
+    tracks: List<Track>,
+    sourceLabel: String?,
+    isLoading: Boolean,
+    error: String?,
+    playback: PlaybackUiState,
+    downloads: Map<String, DownloadTaskState>,
+    onDismiss: () -> Unit,
+    onRetry: () -> Unit,
+    onPlayAll: () -> Unit,
+    onShuffle: () -> Unit,
+    onTrackClick: (Int) -> Unit,
+    onToggleLike: (Track) -> Unit,
+    onMoreTrack: (Track) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val accent = Color(mix.accentHex)
+    val resolvedCover = mix.coverUrl ?: tracks.firstOrNull { !it.coverUrl.isNullOrBlank() }?.coverUrl
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = GraphiteSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 20.dp)
+                .testTag("home_mix_sheet_${mix.id}")
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(68.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(accent.copy(alpha = 0.22f))
+                        .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                ) {
+                    if (!resolvedCover.isNullOrBlank()) {
+                        TrackCoverImage(
+                            coverUrl = resolvedCover,
+                            contentDescription = mix.title,
+                            cornerRadius = 15.dp,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.LibraryMusic,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(14.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = mix.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = buildString {
+                            append(mix.subtitle)
+                            if (tracks.isNotEmpty()) {
+                                append(" · ")
+                                append(tracks.size)
+                                append(" тр.")
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (!sourceLabel.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = sourceLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                IconButton(onClick = onRetry, enabled = !isLoading) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Обновить подборку",
+                        tint = TextSecondary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Button(
+                    onClick = onPlayAll,
+                    enabled = tracks.isNotEmpty(),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .testTag("home_mix_sheet_play_all")
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Слушать", style = MaterialTheme.typography.labelLarge)
+                }
+
+                OutlinedButton(
+                    onClick = onShuffle,
+                    enabled = tracks.size > 1,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, HairlineWhite),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .testTag("home_mix_sheet_shuffle")
+                ) {
+                    Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Перемешать", style = MaterialTheme.typography.labelLarge, color = TextPrimary)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            when {
+                isLoading && tracks.isEmpty() -> {
+                    ShimmerTrackSkeleton(count = 6)
+                }
+                error != null && tracks.isEmpty() -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(GraphiteSurfaceElevated)
+                            .border(1.dp, HairlineWhite, RoundedCornerShape(16.dp))
+                            .padding(18.dp)
+                    ) {
+                        Text(
+                            text = error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(onClick = onRetry, shape = RoundedCornerShape(12.dp)) {
+                            Text("Повторить")
+                        }
+                    }
+                }
+                tracks.isEmpty() -> {
+                    Text(
+                        text = "В этой подборке пока нет доступных треков",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp)
+                    )
+                }
+                else -> {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 420.dp)
+                    ) {
+                        itemsIndexed(tracks, key = { idx, t -> "sheet_${mix.id}_${idx}_${t.id}" }) { idx, track ->
+                            TrackRowItem(
+                                track = track,
+                                isCurrentTrack = playback.currentTrack?.id == track.id,
+                                isPlaying = playback.isPlaying,
+                                downloadState = downloads[track.id],
+                                unavailableInfo = playback.unavailableTracks[track.id],
+                                onClick = { onTrackClick(idx) },
+                                onLikeClick = { onToggleLike(track) },
+                                onMoreClick = { onMoreTrack(track) }
+                            )
+                        }
+                    }
+                }
             }
         }
     }

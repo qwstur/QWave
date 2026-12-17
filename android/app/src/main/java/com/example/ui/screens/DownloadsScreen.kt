@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,12 +29,14 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,20 +51,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.QwstursApp
 import com.example.R
 import com.example.data.model.DownloadTaskState
 import com.example.data.model.StorageStats
 import com.example.data.model.Track
+import com.example.data.repository.TrackExportHelper
 import com.example.playback.PlaybackUiState
+import kotlinx.coroutines.launch
 import com.example.ui.components.PlayingBarsIndicator
 import com.example.ui.components.TrackCoverImage
 import com.example.ui.components.formatBytes
@@ -92,10 +101,49 @@ fun DownloadsScreen(
     onDeleteTrackDownload: (Track) -> Unit,
     onClearNonAudioCache: () -> Unit,
     onClearAllDownloads: () -> Unit,
-    onMoreTrack: (Track) -> Unit
+    onMoreTrack: (Track) -> Unit,
+    exportFolderLabel: String = "",
+    onExportTrack: ((Track) -> Unit)? = null
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val appSettings by remember(context) {
+        (context.applicationContext as? QwstursApp)?.repository?.settings
+    }?.collectAsStateWithLifecycle(initialValue = null) ?: remember { mutableStateOf(null) }
+    val resolvedExportLabel = exportFolderLabel.ifBlank {
+        appSettings?.exportFolderLabel.orEmpty()
+    }.ifBlank { TrackExportHelper.DEFAULT_PUBLIC_FOLDER_LABEL }
+
     var filterQuery by remember { mutableStateOf("") }
     var showDeleteAllDialog by remember { mutableStateOf(false) }
+    var exportingTrackIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    val triggerExport: (Track) -> Unit = { targetTrack ->
+        if (onExportTrack != null) {
+            onExportTrack(targetTrack)
+        } else if (targetTrack.id !in exportingTrackIds) {
+            exportingTrackIds = exportingTrackIds + targetTrack.id
+            Toast.makeText(context, "Сохраняем MP3 и обложку «${targetTrack.title}»…", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val res = TrackExportHelper.exportTrack(context, targetTrack)
+                exportingTrackIds = exportingTrackIds - targetTrack.id
+                res.onSuccess { exported ->
+                    val extra = if (exported.coverFileName != null) " + обложка" else ""
+                    Toast.makeText(
+                        context,
+                        "Сохранено: ${exported.audioFileName}$extra (${exported.folderLabel})",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: "Не удалось экспортировать трек",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
 
     val filteredTracks = remember(downloadedTracks, filterQuery) {
         if (filterQuery.isBlank()) downloadedTracks
@@ -267,12 +315,27 @@ fun DownloadsScreen(
             }
 
             item(key = "downloads_list_title") {
-                Text(
-                    text = "Скачанные треки (${filteredTracks.size})",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = TextSecondary,
-                    modifier = Modifier.padding(top = 4.dp)
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                ) {
+                    Text(
+                        text = "Скачанные треки (${filteredTracks.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextSecondary
+                    )
+                    Text(
+                        text = "Экспорт: $resolvedExportLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 8.dp)
+                    )
+                }
             }
 
             itemsIndexed(filteredTracks, key = { _, t -> "dl_${t.id}" }) { _, track ->
@@ -281,7 +344,9 @@ fun DownloadsScreen(
                     track = track,
                     isCurrentTrack = playback.currentTrack?.id == track.id,
                     isPlaying = playback.isPlaying,
+                    isExporting = track.id in exportingTrackIds,
                     onClick = { onPlayTracks(downloadedTracks, originalIndex) },
+                    onExportClick = { triggerExport(track) },
                     onDeleteClick = { onDeleteTrackDownload(track) },
                     onMoreClick = { onMoreTrack(track) }
                 )
@@ -504,7 +569,9 @@ private fun DownloadedTrackRow(
     track: Track,
     isCurrentTrack: Boolean,
     isPlaying: Boolean,
+    isExporting: Boolean,
     onClick: () -> Unit,
+    onExportClick: () -> Unit,
     onDeleteClick: () -> Unit,
     onMoreClick: () -> Unit
 ) {
@@ -578,9 +645,32 @@ private fun DownloadedTrackRow(
         }
 
         IconButton(
+            onClick = onExportClick,
+            enabled = !isExporting,
+            modifier = Modifier
+                .size(42.dp)
+                .testTag("downloaded_export_${track.id}")
+        ) {
+            if (isExporting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.SaveAlt,
+                    contentDescription = "Экспорт MP3 и обложки в папку",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+
+        IconButton(
             onClick = onDeleteClick,
             modifier = Modifier
-                .size(44.dp)
+                .size(42.dp)
                 .testTag("downloaded_delete_${track.id}")
         ) {
             Icon(

@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.os.Build
 import android.view.LayoutInflater
 import android.view.ViewGroup
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
@@ -83,6 +84,7 @@ import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -109,6 +111,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -128,6 +131,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -142,6 +146,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -171,6 +176,7 @@ import com.example.data.model.Track
 import com.example.data.model.VideoCanvasMode
 import com.example.data.model.upgradeArtworkUrl
 import com.example.data.network.MultiSourceAudioClient
+import com.example.data.repository.TrackExportHelper
 import com.example.playback.PlaybackUiState
 import com.example.ui.components.OpticalPlayButton
 import com.example.ui.components.TrackCoverImage
@@ -199,6 +205,7 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.qwstursGlassSurface
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -230,13 +237,44 @@ fun FullPlayerScreen(
     onRefreshLyrics: () -> Unit,
     onJumpToQueueIndex: (Int) -> Unit,
     onRemoveFromQueue: (Int) -> Unit,
-    onOpenArtist: (String) -> Unit = {}
+    onOpenArtist: (String) -> Unit = {},
+    onExportTrack: ((Track) -> Unit)? = null
 ) {
     val track = playback.currentTrack ?: return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showLyrics by rememberSaveable { mutableStateOf(false) }
     var isKaraokeMode by rememberSaveable { mutableStateOf(false) }
     var showQueueSheet by remember { mutableStateOf(false) }
     var isCustomizing by remember { mutableStateOf(false) }
+    var isExportingTrack by remember(track.id) { mutableStateOf(false) }
+
+    val triggerExportTrack: (Track) -> Unit = { target ->
+        if (onExportTrack != null) {
+            onExportTrack(target)
+        } else if (!isExportingTrack) {
+            isExportingTrack = true
+            Toast.makeText(context, "Сохраняем MP3 и обложку «${target.title}»…", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                val res = TrackExportHelper.exportTrack(context, target)
+                isExportingTrack = false
+                res.onSuccess { exported ->
+                    val extra = if (exported.coverFileName != null) " + обложка" else ""
+                    Toast.makeText(
+                        context,
+                        "Сохранено: ${exported.audioFileName}$extra (${exported.folderLabel})",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: "Не удалось экспортировать трек",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
 
     LaunchedEffect(hiddenPlayerElements) {
         if (hiddenPlayerElements.contains("lyrics-toggle")) {
@@ -290,6 +328,7 @@ fun FullPlayerScreen(
                 isEqualizerEnabled = isEqualizerEnabled,
                 hiddenPlayerElements = hiddenPlayerElements,
                 downloadState = downloadState,
+                isExporting = isExportingTrack,
                 onSetShowLyrics = { showLyrics = it },
                 onToggleKaraoke = { isKaraokeMode = it },
                 onOpenQueue = { showQueueSheet = true },
@@ -304,6 +343,7 @@ fun FullPlayerScreen(
                 onCyclePlaybackSpeed = onCyclePlaybackSpeed,
                 onToggleLike = onToggleLike,
                 onDownloadTrack = onDownloadTrack,
+                onExportTrack = triggerExportTrack,
                 onRetryPlayback = onRetryPlayback,
                 onRefreshLyrics = onRefreshLyrics,
                 onOpenArtist = onOpenArtist
@@ -334,6 +374,7 @@ fun FullPlayerScreen(
                             isEqualizerEnabled = isEqualizerEnabled,
                             hiddenPlayerElements = hiddenPlayerElements,
                             downloadState = downloadState,
+                            isExporting = isExportingTrack,
                             onToggleLyrics = { showLyrics = !showLyrics },
                             onSetShowLyrics = { showLyrics = it },
                             onToggleKaraoke = { isKaraokeMode = it },
@@ -349,6 +390,7 @@ fun FullPlayerScreen(
                             onCyclePlaybackSpeed = onCyclePlaybackSpeed,
                             onToggleLike = onToggleLike,
                             onDownloadTrack = onDownloadTrack,
+                            onExportTrack = triggerExportTrack,
                             onRetryPlayback = onRetryPlayback,
                             onRefreshLyrics = onRefreshLyrics,
                             onOpenArtist = onOpenArtist
@@ -372,6 +414,7 @@ fun FullPlayerScreen(
                             isEqualizerEnabled = isEqualizerEnabled,
                             hiddenPlayerElements = hiddenPlayerElements,
                             downloadState = downloadState,
+                            isExporting = isExportingTrack,
                             onSetShowLyrics = { showLyrics = it },
                             onToggleKaraoke = { isKaraokeMode = it },
                             onOpenQueue = { showQueueSheet = true },
@@ -386,6 +429,7 @@ fun FullPlayerScreen(
                             onCyclePlaybackSpeed = onCyclePlaybackSpeed,
                             onToggleLike = onToggleLike,
                             onDownloadTrack = onDownloadTrack,
+                            onExportTrack = triggerExportTrack,
                             onRetryPlayback = onRetryPlayback,
                             onRefreshLyrics = onRefreshLyrics,
                             onOpenArtist = onOpenArtist
@@ -468,6 +512,7 @@ private fun ImmersiveWaveformPlayerLayout(
     isEqualizerEnabled: Boolean,
     hiddenPlayerElements: Set<String> = emptySet(),
     downloadState: DownloadTaskState?,
+    isExporting: Boolean = false,
     onToggleLyrics: () -> Unit,
     onSetShowLyrics: (Boolean) -> Unit,
     onToggleKaraoke: (Boolean) -> Unit,
@@ -483,6 +528,7 @@ private fun ImmersiveWaveformPlayerLayout(
     onCyclePlaybackSpeed: () -> Unit,
     onToggleLike: () -> Unit,
     onDownloadTrack: (Track) -> Unit,
+    onExportTrack: (Track) -> Unit,
     onRetryPlayback: () -> Unit,
     onRefreshLyrics: () -> Unit,
     onOpenArtist: (String) -> Unit
@@ -1095,6 +1141,31 @@ private fun ImmersiveWaveformPlayerLayout(
                     }
                 }
 
+                if (!hiddenPlayerElements.contains("export-mp3")) {
+                    IconButton(
+                        onClick = { onExportTrack(track) },
+                        enabled = !isExporting,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("full_player_export")
+                    ) {
+                        if (isExporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.SaveAlt,
+                                contentDescription = "Скачать MP3 и обложку в папку",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                    }
+                }
+
                 if (!hiddenPlayerElements.contains("lyrics-toggle")) {
                     IconButton(
                         onClick = onToggleLyrics,
@@ -1133,6 +1204,7 @@ private fun ClassicOrGlassPlayerLayout(
     isEqualizerEnabled: Boolean,
     hiddenPlayerElements: Set<String> = emptySet(),
     downloadState: DownloadTaskState?,
+    isExporting: Boolean = false,
     onSetShowLyrics: (Boolean) -> Unit,
     onToggleKaraoke: (Boolean) -> Unit,
     onOpenQueue: () -> Unit,
@@ -1147,6 +1219,7 @@ private fun ClassicOrGlassPlayerLayout(
     onCyclePlaybackSpeed: () -> Unit,
     onToggleLike: () -> Unit,
     onDownloadTrack: (Track) -> Unit,
+    onExportTrack: (Track) -> Unit,
     onRetryPlayback: () -> Unit,
     onRefreshLyrics: () -> Unit,
     onOpenArtist: (String) -> Unit
@@ -1365,6 +1438,7 @@ private fun ClassicOrGlassPlayerLayout(
                         error = playback.lyricsError,
                         positionMsFlow = positionMsFlow,
                         isKaraokeMode = isKaraokeMode,
+                        showKaraokeToggle = !hiddenPlayerElements.contains("karaoke"),
                         onToggleKaraoke = onToggleKaraoke,
                         onSeekTo = { targetMs ->
                             onSeekTo(targetMs)
@@ -1581,6 +1655,30 @@ private fun ClassicOrGlassPlayerLayout(
                                     else -> Icon(
                                         imageVector = Icons.Rounded.Download,
                                         contentDescription = stringResource(R.string.cd_download),
+                                        tint = TextSecondary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (!hiddenPlayerElements.contains("export-mp3")) {
+                            IconButton(
+                                onClick = { onExportTrack(track) },
+                                enabled = !isExporting,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .testTag("full_player_export")
+                            ) {
+                                if (isExporting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SaveAlt,
+                                        contentDescription = "Скачать MP3 и обложку в папку",
                                         tint = TextSecondary,
                                         modifier = Modifier.size(22.dp)
                                     )
@@ -2687,6 +2785,7 @@ private fun LandscapeFullPlayerLayout(
     isEqualizerEnabled: Boolean,
     hiddenPlayerElements: Set<String> = emptySet(),
     downloadState: DownloadTaskState?,
+    isExporting: Boolean = false,
     onSetShowLyrics: (Boolean) -> Unit,
     onToggleKaraoke: (Boolean) -> Unit,
     onOpenQueue: () -> Unit,
@@ -2701,6 +2800,7 @@ private fun LandscapeFullPlayerLayout(
     onCyclePlaybackSpeed: () -> Unit,
     onToggleLike: () -> Unit,
     onDownloadTrack: (Track) -> Unit,
+    onExportTrack: (Track) -> Unit,
     onRetryPlayback: () -> Unit,
     onRefreshLyrics: () -> Unit,
     onOpenArtist: (String) -> Unit
@@ -3074,6 +3174,33 @@ private fun LandscapeFullPlayerLayout(
                         }
                     }
 
+                    if (!hiddenPlayerElements.contains("export-mp3")) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .clickable(enabled = !isExporting) { onExportTrack(track) }
+                                .testTag("full_player_export")
+                        ) {
+                            if (isExporting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.SaveAlt,
+                                    contentDescription = "Скачать MP3 и обложку в папку",
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+
                     if (!hiddenPlayerElements.contains("download")) {
                         Box(
                             contentAlignment = Alignment.Center,
@@ -3339,6 +3466,8 @@ private fun PlayerCustomizationOverlay(
     val allItems = PlayerCustomItem.entries
     val hiddenItems = allItems.filter { hiddenElements.contains(it.id) }
     val activeItems = allItems.filter { !hiddenElements.contains(it.id) }
+    val restoreThresholdPx = with(LocalDensity.current) { 52.dp.toPx() }
+    var isRestoreDropReady by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -3434,9 +3563,11 @@ private fun PlayerCustomizationOverlay(
                                 label = "ropeSwing_${item.id}"
                             )
                             val isDragging = abs(dragOffset.x) > 4f || abs(dragOffset.y) > 4f
+                            val isPastThreshold = dragOffset.x > restoreThresholdPx
 
                             Box(
                                 modifier = Modifier
+                                    .zIndex(if (isDragging) 10f else 0f)
                                     .fillMaxWidth()
                                     .offset { IntOffset(dragOffset.x.roundToInt(), dragOffset.y.roundToInt()) }
                                     .graphicsLayer {
@@ -3445,7 +3576,7 @@ private fun PlayerCustomizationOverlay(
                                     }
                                     .clip(RoundedCornerShape(100.dp))
                                     .background(
-                                        if (dragOffset.x > 90f) MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
+                                        if (isPastThreshold) MaterialTheme.colorScheme.primary.copy(alpha = 0.34f)
                                         else Color.White.copy(alpha = 0.10f)
                                     )
                                     .border(
@@ -3456,20 +3587,23 @@ private fun PlayerCustomizationOverlay(
                                     .pointerInput(item.id, hiddenElements) {
                                         detectDragGestures(
                                             onDragEnd = {
-                                                if (dragOffset.x > 90f) {
+                                                if (dragOffset.x > restoreThresholdPx) {
                                                     onUpdate(hiddenElements - item.id)
                                                 }
                                                 dragOffset = Offset.Zero
                                                 dragVelX = 0f
+                                                isRestoreDropReady = false
                                             },
                                             onDragCancel = {
                                                 dragOffset = Offset.Zero
                                                 dragVelX = 0f
+                                                isRestoreDropReady = false
                                             }
                                         ) { change, amount ->
                                             change.consume()
                                             dragOffset += amount
                                             dragVelX = amount.x
+                                            isRestoreDropReady = dragOffset.x > restoreThresholdPx
                                         }
                                     }
                                     .clickable { onUpdate(hiddenElements - item.id) }
@@ -3494,15 +3628,22 @@ private fun PlayerCustomizationOverlay(
                         .weight(1.08f)
                         .fillMaxHeight()
                         .clip(RoundedCornerShape(18.dp))
-                        .background(Color(0xFF0F131E).copy(alpha = 0.80f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(18.dp))
+                        .background(
+                            if (isRestoreDropReady) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                            else Color(0xFF0F131E).copy(alpha = 0.80f)
+                        )
+                        .border(
+                            width = if (isRestoreDropReady) 1.5.dp else 1.dp,
+                            color = if (isRestoreDropReady) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(18.dp)
+                        )
                         .padding(10.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     Text(
-                        text = "Сейчас в плеере",
+                        text = if (isRestoreDropReady) "Отпустите чтобы вернуть" else "Сейчас в плеере",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White
+                        color = if (isRestoreDropReady) MaterialTheme.colorScheme.primary else Color.White
                     )
                     Text(
                         text = "Нажмите чтобы убрать",

@@ -351,6 +351,7 @@ enum class AutoDownloadOnLikeMode(val label: String, val subtitle: String) {
 enum class PlayerCustomItem(val id: String, val label: String) {
     SOURCE_BADGE("source-badge", "Источник"),
     DOWNLOAD("download", "Скачать"),
+    EXPORT_MP3("export-mp3", "Скачать MP3"),
     LIKE("like", "Лайк"),
     SHUFFLE("shuffle", "Перемешать"),
     REPEAT("repeat", "Повтор"),
@@ -384,12 +385,15 @@ data class AppSettings(
     val promptSystemNotifications: Boolean = false,
     val useCoverColorEverywhere: Boolean = false,
     val preferUncensored: Boolean = true,
+    val useYandexRotor: Boolean = false,
     val youtubeBypassEnabled: Boolean = true,
     val secretSettingsUnlocked: Boolean = false,
     val airfryerModeEnabled: Boolean = false,
     val blockMadkidEnabled: Boolean = false,
     val blockPhonkEnabled: Boolean = false,
     val hiddenPlayerElements: Set<String> = emptySet(),
+    val exportFolderUri: String? = null,
+    val exportFolderLabel: String = "",
     val equalizer: EqualizerSettings = EqualizerSettings(),
     val cloudSync: CloudSyncSettings = CloudSyncSettings()
 )

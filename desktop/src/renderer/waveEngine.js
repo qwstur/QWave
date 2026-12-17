@@ -121,11 +121,6 @@ export function analyzeSeedProfile(seedTracks) {
 
 function buildWaveQueries(profile, waveConfig) {
   const moodObj = WAVE_MOODS.find(m => m.id === waveConfig.mood) || WAVE_MOODS[0];
-  const moodHint = waveConfig.mood === 'energetic' ? 'remix beat'
-    : waveConfig.mood === 'calm' ? 'acoustic chill'
-    : waveConfig.mood === 'sad' ? 'slow melancholic'
-    : waveConfig.mood === 'work' ? 'instrumental'
-    : '';
 
   const langHint = waveConfig.language === 'ru' ? 'русские треки'
     : waveConfig.language === 'intl' ? 'english indie electronic'
@@ -296,7 +291,7 @@ export async function generateWaveTracks({
     }
   }
 
-  const rotorAccepted = [];
+  const radioAccepted = [];
   const acceptDistinctList = (list, outArr, maxPerArtist = 1) => {
     for (const item of filterByLanguage(list || [], cfg.language)) {
       if (!isAllowedCandidate(item)) continue;
@@ -307,9 +302,7 @@ export async function generateWaveTracks({
       outArr.push(item);
     }
   };
-  acceptDistinctList(rotorTracks, rotorAccepted, 1);
-
-  const radioAccepted = [];
+  acceptDistinctList(rotorTracks, radioAccepted, 1);
   acceptDistinctList(smartRadioTracks, radioAccepted, 1);
 
   const discovered = [];
@@ -348,8 +341,8 @@ export async function generateWaveTracks({
 
   const tryEmitEarly = (force = false) => {
     if (initialEmitted || typeof onInitialReady !== 'function') return;
-    // Prefer official Yandex Rotor or Smart Radio tracks; never emit fallback search junk before radio resolves
-    const primaryPool = [...rotorAccepted, ...radioAccepted].filter(t => t && !emittedIds.has(t.id));
+    // Prefer Smart Taste Radio tracks; never emit fallback search junk before radio resolves
+    const primaryPool = radioAccepted.filter(t => t && !emittedIds.has(t.id));
     const poolSoFar = (primaryPool.length >= 4 || force)
       ? [...primaryPool, ...chosenAnchors, ...(force ? discovered : [])].filter(t => t && !emittedIds.has(t.id))
       : [];
@@ -362,50 +355,41 @@ export async function generateWaveTracks({
     }
   };
 
-  if (rotorAccepted.length + radioAccepted.length >= 6) {
+  if (radioAccepted.length >= 6) {
     tryEmitEarly(false);
   }
 
-  // Wait for Yandex Rotor & Smart Taste Radio first so real Wave recommendations win cleanly
-  const primaryTasks = [];
+  // Wait for optional Yandex Rotor (only when enabled in Settings) + Smart Taste Radio
   if (!offlineOnly && rotorPromise && typeof rotorPromise.then === 'function') {
-    primaryTasks.push(
-      Promise.race([
-        Promise.resolve(rotorPromise),
-        new Promise(r => setTimeout(() => r(null), 3200))
-      ]).then((session) => {
-        acceptDistinctList(session?.tracks || [], rotorAccepted, 1);
-      }).catch(() => {})
-    );
+    await Promise.race([
+      Promise.resolve(rotorPromise),
+      new Promise(r => setTimeout(() => r([]), 2600))
+    ]).then((tracks) => {
+      acceptDistinctList(tracks || [], radioAccepted, 1);
+    }).catch(() => {});
   }
   if (!offlineOnly && smartRadioPromise && typeof smartRadioPromise.then === 'function') {
-    primaryTasks.push(
-      Promise.race([
-        Promise.resolve(smartRadioPromise),
-        new Promise(r => setTimeout(() => r([]), 3800))
-      ]).then((tracks) => {
-        acceptDistinctList(tracks || [], radioAccepted, 1);
-      }).catch(() => {})
-    );
-  }
+    await Promise.race([
+      Promise.resolve(smartRadioPromise),
+      new Promise(r => setTimeout(() => r([]), 3800))
+    ]).then((tracks) => {
+      acceptDistinctList(tracks || [], radioAccepted, 1);
+    }).catch(() => {});
 
-  if (primaryTasks.length) {
-    await Promise.allSettled(primaryTasks);
-    // Keep Yandex Rotor pure when Yandex returned real tracks; otherwise use Smart Radio
-    if (rotorAccepted.length >= 5 || radioAccepted.length >= 6) {
+    if (radioAccepted.length >= 6) {
       tryEmitEarly(false);
     }
   }
 
-  // Only run genre/mood search fallback if primary Yandex Rotor + Smart Radio didn't fill targetSize
-  const currentTotal = rotorAccepted.length + radioAccepted.length + chosenAnchors.length;
+  // Only run genre/mood search fallback if Smart Radio + anchors didn't fill targetSize
+  const currentTotal = radioAccepted.length + chosenAnchors.length;
   if (!offlineOnly && typeof fetchOnlineFn === 'function' && currentTotal < targetSize) {
     const queries = buildWaveQueries(profile, cfg);
     const searchTasks = queries.map(q =>
       Promise.resolve(fetchOnlineFn(q))
         .then((list) => {
           scoreAndAcceptOnline(list);
-          if (!initialEmitted && (rotorAccepted.length + radioAccepted.length + discovered.length >= 6)) {
+          if (!initialEmitted && (radioAccepted.length + discovered.length >= 6)) {
             tryEmitEarly(true);
           }
         })
@@ -417,17 +401,13 @@ export async function generateWaveTracks({
     ]);
   }
 
-  const remainingRotor = rotorAccepted.filter(t => !emittedIds.has(t.id));
   const remainingRadio = radioAccepted.filter(t => !emittedIds.has(t.id));
   const remainingDiscovered = discovered.filter(t => !emittedIds.has(t.id));
   const remainingAnchors = chosenAnchors.filter(t => !emittedIds.has(t.id));
 
   const targetRemaining = Math.max(0, targetSize - emittedIds.size);
-  // Keep official Yandex Rotor wave pure when Yandex returned real tracks
-  const combined = rotorAccepted.length >= 5
-    ? [...remainingRotor]
-    : [...remainingRotor, ...remainingRadio];
-  if (combined.length < targetRemaining && rotorAccepted.length < 5) {
+  const combined = [...remainingRadio];
+  if (combined.length < targetRemaining) {
     combined.push(...remainingAnchors.slice(0, targetRemaining - combined.length));
   }
   if (combined.length < targetRemaining) {
@@ -435,12 +415,10 @@ export async function generateWaveTracks({
   }
 
   if (!initialEmitted && combined.length < targetSize) {
-    // Allow up to 2 per artist only if still short of targetSize
-    acceptDistinctList(rotorTracks, combined, 2);
-    acceptDistinctList(smartRadioTracks, combined, 2);
     const extraPool = filterByLanguage([...baseSeed, ...fallbackTracks], cfg.language)
-      .filter(t => !usedIds.has(t.id) && !usedKeys.has(normTrackKey(t)) && isAllowedCandidate(t) && canAcceptArtist(t, 2));
+      .filter(t => !usedIds.has(t.id) && !usedKeys.has(normTrackKey(t)) && isAllowedCandidate(t) && canAcceptArtist(t, 1));
     for (const extra of pickRandomSubset(extraPool, targetSize - combined.length)) {
+      if (!canAcceptArtist(extra, 1)) continue;
       recordAccepted(extra);
       combined.push(extra);
     }

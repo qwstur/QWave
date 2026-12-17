@@ -21,16 +21,23 @@ import androidx.palette.graphics.Palette
 import coil.Coil
 import coil.request.ImageRequest
 import coil.request.SuccessResult
+import com.example.QwstursApp
 import com.example.data.model.CrossfadeDuration
 import com.example.data.model.LyricsData
 import com.example.data.model.RepeatModeState
+import com.example.data.model.ResolvedStream
 import com.example.data.model.StreamResolutionException
 import com.example.data.model.StreamSource
 import com.example.data.model.Track
 import com.example.data.model.TrackUnavailableInfo
 import com.example.data.model.TrackUnavailableKind
 import com.example.data.model.upgradeArtworkUrl
+import com.example.data.network.MultiSourceAudioClient
 import com.example.data.repository.MusicRepository
+import okhttp3.OkHttpClient
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -119,6 +126,9 @@ class PlaybackManager(
     private var lastObservedPositionMs: Long = 0L
 
     @Volatile
+    private var lastStallWatchdogArmMs: Long = 0L
+
+    @Volatile
     private var hasReachedReadyForCurrentTrack: Boolean = false
 
     private var lastPrefetchWindowKey: String? = null
@@ -199,6 +209,33 @@ class PlaybackManager(
                 prefetchUpcomingTracks()
             } else if (playbackState == Player.STATE_ENDED) {
                 clearStallWatchdog()
+                val currentTrack = _state.value.currentTrack
+                val currentSource = _state.value.streamSource
+                val ctrlDur = mediaController?.duration?.takeIf { it > 0L } ?: 0L
+                val reachedPos = maxOf(mediaController?.currentPosition ?: 0L, lastObservedPositionMs)
+                if (currentTrack != null &&
+                    ctrlDur > 45_000L &&
+                    reachedPos in 10_000L..(ctrlDur - 12_000L) &&
+                    currentSource != StreamSource.UNKNOWN &&
+                    currentSource != StreamSource.LOCAL_CACHE
+                ) {
+                    if (failedTrackId != currentTrack.id) {
+                        failedTrackId = currentTrack.id
+                        failedSourcesForTrack.clear()
+                    }
+                    failedSourcesForTrack.add(currentSource)
+                    if (failedSourcesForTrack.size <= 2) {
+                        repository.invalidateCachedStream(currentTrack.id)
+                        loadAndPlayTrack(
+                            track = currentTrack,
+                            autoPlay = true,
+                            excludedSources = failedSourcesForTrack.toSet(),
+                            skipOutgoingFadeOut = true,
+                            initialSeekMs = reachedPos
+                        )
+                        return
+                    }
+                }
                 handleTrackCompleted()
             }
         }
@@ -213,7 +250,11 @@ class PlaybackManager(
                     hasReachedReadyForCurrentTrack &&
                     mediaController?.currentMediaItem?.mediaId == failedTrack.id
                 ) {
-                    (mediaController?.currentPosition ?: 0L).coerceAtLeast(0L)
+                    maxOf(
+                        mediaController?.currentPosition ?: 0L,
+                        lastObservedPositionMs,
+                        _positionMs.value
+                    ).coerceAtLeast(0L)
                 } else {
                     0L
                 }
@@ -224,8 +265,8 @@ class PlaybackManager(
                         failedSourcesForTrack.clear()
                     }
                     failedSourcesForTrack.add(currentSource)
-                    // Seamless automatic failover to another working music service (at most 1 retry)
-                    if (failedSourcesForTrack.size <= 1) {
+                    // Seamless automatic failover to another working music service (up to 2 retries)
+                    if (failedSourcesForTrack.size <= 2) {
                         loadAndPlayTrack(
                             track = failedTrack,
                             autoPlay = true,
@@ -270,6 +311,7 @@ class PlaybackManager(
     }
 
     init {
+        MultiSourceAudioClient.setHlsCacheDir(File(context.cacheDir, "stream_tracks_cache"))
         observePlaybackSettings()
         connectController()
         startPositionTicker()
@@ -383,7 +425,9 @@ class PlaybackManager(
                     if (kotlin.math.abs(effectivePos - lastObservedPositionMs) > 25L) {
                         lastObservedPositionMs = effectivePos
                         if (effectivePos >= 500L) consecutiveAutoSkips = 0
-                        if (activePlaying) armStallWatchdog(loadGeneration)
+                        if (activePlaying && nowSeekMs - lastStallWatchdogArmMs >= 1_500L) {
+                            armStallWatchdog(loadGeneration)
+                        }
                     }
                     if (dur > 0L && _state.value.durationMs != dur) {
                         _state.update { it.copy(durationMs = dur) }
@@ -993,7 +1037,16 @@ class PlaybackManager(
             fadeOutJob?.join()
             if (myGen != loadGeneration) return@launch
 
-            result.onSuccess { stream ->
+            result.onSuccess { rawStream ->
+                val rawIsHls = rawStream.mimeType?.contains("mpegurl", ignoreCase = true) == true ||
+                    rawStream.audioUrl.contains(".m3u8", ignoreCase = true)
+                val stream = if (rawIsHls && rawStream.audioUrl.startsWith("http", ignoreCase = true)) {
+                    cacheHlsStreamLocally(track, rawStream) ?: rawStream
+                } else {
+                    rawStream
+                }
+                if (myGen != loadGeneration) return@launch
+
                 val metadata = MediaMetadata.Builder()
                     .setTitle(track.title)
                     .setArtist(track.artist)
@@ -1170,13 +1223,18 @@ class PlaybackManager(
 
     private fun armStallWatchdog(expectedGen: Long) {
         clearStallWatchdog()
+        lastStallWatchdogArmMs = System.currentTimeMillis()
         val current = _state.value
-        if (expectedGen != loadGeneration || !hasNextTrackForAutoAdvance(current)) return
+        val canFailover = hasReachedReadyForCurrentTrack &&
+            current.streamSource != StreamSource.LOCAL_CACHE &&
+            current.streamSource != StreamSource.UNKNOWN &&
+            failedSourcesForTrack.size < 2
+        if (expectedGen != loadGeneration || (!hasNextTrackForAutoAdvance(current) && !canFailover)) return
 
-        val timeoutMs = if (hasReachedReadyForCurrentTrack || current.playbackError != null) {
-            3_000L
-        } else {
-            7_500L
+        val timeoutMs = when {
+            current.playbackError != null -> 2_500L
+            hasReachedReadyForCurrentTrack -> 8_500L
+            else -> 10_000L
         }
         stallWatchdogJob = scope.launch {
             delay(timeoutMs)
@@ -1193,6 +1251,33 @@ class PlaybackManager(
                 kotlin.math.abs(pos - lastObservedPositionMs) <= 25L
             if (!stuck) return@launch
 
+            val currentTrack = latestState.currentTrack
+            val currentSource = latestState.streamSource
+            if (currentTrack != null &&
+                hasReachedReadyForCurrentTrack &&
+                currentSource != StreamSource.LOCAL_CACHE &&
+                currentSource != StreamSource.UNKNOWN
+            ) {
+                if (failedTrackId != currentTrack.id) {
+                    failedTrackId = currentTrack.id
+                    failedSourcesForTrack.clear()
+                }
+                failedSourcesForTrack.add(currentSource)
+                if (failedSourcesForTrack.size <= 2) {
+                    val resumePosMs = maxOf(pos, lastObservedPositionMs, _positionMs.value).coerceAtLeast(0L)
+                    repository.invalidateCachedStream(currentTrack.id)
+                    loadAndPlayTrack(
+                        track = currentTrack,
+                        autoPlay = true,
+                        excludedSources = failedSourcesForTrack.toSet(),
+                        skipOutgoingFadeOut = true,
+                        initialSeekMs = resumePosMs
+                    )
+                    return@launch
+                }
+            }
+
+            if (!hasNextTrackForAutoAdvance(latestState)) return@launch
             val maxSkips = latestState.queue.size.coerceAtMost(6)
             if (consecutiveAutoSkips >= maxSkips) {
                 _notices.tryEmit("Не удалось воспроизвести несколько треков подряд")
@@ -1203,6 +1288,49 @@ class PlaybackManager(
             skipNext(fromAutoEnd = false, keepConsecutiveSkips = true)
         }
     }
+
+    private suspend fun cacheHlsStreamLocally(track: Track, stream: ResolvedStream): ResolvedStream? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val app = context.applicationContext as? QwstursApp
+                val client = (app?.mediaOkHttpClient ?: OkHttpClient()).newBuilder()
+                    .connectTimeout(4000, TimeUnit.MILLISECONDS)
+                    .readTimeout(8000, TimeUnit.MILLISECONDS)
+                    .callTimeout(25000, TimeUnit.MILLISECONDS)
+                    .build()
+                val cacheDir = File(context.cacheDir, "stream_tracks_cache").apply { mkdirs() }
+                val hash = MessageDigest.getInstance("SHA-256")
+                    .digest(track.id.toByteArray(Charsets.UTF_8))
+                    .joinToString("") { "%02x".format(it) }
+                val partFile = File(cacheDir, "${hash}__${stream.source.name}_${System.currentTimeMillis()}.part")
+                val minBytes = if (track.durationMs >= 75_000L) 650L * 1024L else 16_384L
+                val headers = buildMap {
+                    put("User-Agent", stream.audioUserAgent ?: MultiSourceAudioClient.WEB_USER_AGENT)
+                }
+                val tmpTarget = File(cacheDir, "${hash}__${stream.source.name}.hls_tmp")
+                val dl = MultiSourceAudioClient.downloadHlsToFileWithClient(
+                    client = client,
+                    m3u8Url = stream.audioUrl,
+                    partFile = partFile,
+                    targetFile = tmpTarget,
+                    headers = headers,
+                    minBytes = minBytes
+                ).getOrNull() ?: return@runCatching null
+
+                val ext = if (dl.mimeType == "audio/mp4") "m4a" else "mp3"
+                val finalFile = File(cacheDir, "${hash}__${stream.source.name}.$ext")
+                if (finalFile.exists()) runCatching { finalFile.delete() }
+                if (!tmpTarget.renameTo(finalFile)) {
+                    tmpTarget.copyTo(finalFile, overwrite = true)
+                    runCatching { tmpTarget.delete() }
+                }
+                stream.copy(
+                    audioUrl = finalFile.toURI().toString(),
+                    audioUserAgent = null,
+                    mimeType = dl.mimeType
+                )
+            }.getOrNull()
+        }
 
     private fun findNextPlayableIndex(
         state: PlaybackUiState,

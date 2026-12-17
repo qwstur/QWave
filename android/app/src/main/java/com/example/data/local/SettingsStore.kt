@@ -88,12 +88,15 @@ class SettingsStore(private val context: Context) {
             promptSystemNotifications = prefs[KEY_PROMPT_NOTIFS] ?: false,
             useCoverColorEverywhere = prefs[KEY_COVER_COLOR_EVERYWHERE] ?: false,
             preferUncensored = prefs[KEY_PREFER_UNCENSORED] ?: true,
+            useYandexRotor = prefs[KEY_USE_YANDEX_ROTOR] ?: false,
             youtubeBypassEnabled = prefs[KEY_YT_BYPASS] ?: true,
             secretSettingsUnlocked = prefs[KEY_SECRET_UNLOCKED] ?: false,
             airfryerModeEnabled = prefs[KEY_AIRFRYER_MODE] ?: false,
             blockMadkidEnabled = prefs[KEY_BLOCK_MADKID] ?: false,
             blockPhonkEnabled = prefs[KEY_BLOCK_PHONK] ?: false,
             hiddenPlayerElements = prefs[KEY_HIDDEN_PLAYER_ELEMENTS] ?: emptySet(),
+            exportFolderUri = prefs[KEY_EXPORT_FOLDER_URI]?.takeIf { it.isNotBlank() },
+            exportFolderLabel = prefs[KEY_EXPORT_FOLDER_LABEL].orEmpty(),
             equalizer = EqualizerSettings(
                 enabled = prefs[KEY_EQ_ENABLED] ?: false,
                 preset = preset,
@@ -196,6 +199,10 @@ class SettingsStore(private val context: Context) {
         context.settingsDataStore.edit { it[KEY_PREFER_UNCENSORED] = enabled }
     }
 
+    suspend fun setUseYandexRotor(enabled: Boolean) {
+        context.settingsDataStore.edit { it[KEY_USE_YANDEX_ROTOR] = enabled }
+    }
+
     suspend fun setYoutubeBypassEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[KEY_YT_BYPASS] = enabled }
     }
@@ -225,6 +232,19 @@ class SettingsStore(private val context: Context) {
             val current = prefs[KEY_HIDDEN_PLAYER_ELEMENTS]?.toMutableSet() ?: mutableSetOf()
             if (!current.add(id)) current.remove(id)
             prefs[KEY_HIDDEN_PLAYER_ELEMENTS] = current
+        }
+    }
+
+    suspend fun setExportFolder(uri: String?, label: String) {
+        context.settingsDataStore.edit { prefs ->
+            val cleanUri = uri?.trim().orEmpty()
+            if (cleanUri.isEmpty()) {
+                prefs.remove(KEY_EXPORT_FOLDER_URI)
+                prefs.remove(KEY_EXPORT_FOLDER_LABEL)
+            } else {
+                prefs[KEY_EXPORT_FOLDER_URI] = cleanUri
+                prefs[KEY_EXPORT_FOLDER_LABEL] = label.trim()
+            }
         }
     }
 
@@ -335,12 +355,15 @@ class SettingsStore(private val context: Context) {
         private val KEY_PROMPT_NOTIFS = booleanPreferencesKey("prompt_system_notifications")
         private val KEY_COVER_COLOR_EVERYWHERE = booleanPreferencesKey("use_cover_color_everywhere")
         private val KEY_PREFER_UNCENSORED = booleanPreferencesKey("prefer_uncensored")
+        private val KEY_USE_YANDEX_ROTOR = booleanPreferencesKey("use_yandex_rotor")
         private val KEY_YT_BYPASS = booleanPreferencesKey("youtube_bypass_enabled")
         private val KEY_SECRET_UNLOCKED = booleanPreferencesKey("secret_settings_unlocked")
         private val KEY_AIRFRYER_MODE = booleanPreferencesKey("airfryer_mode_enabled")
         private val KEY_BLOCK_MADKID = booleanPreferencesKey("block_madkid_enabled")
         private val KEY_BLOCK_PHONK = booleanPreferencesKey("block_phonk_enabled")
         private val KEY_HIDDEN_PLAYER_ELEMENTS = stringSetPreferencesKey("hidden_player_elements")
+        private val KEY_EXPORT_FOLDER_URI = stringPreferencesKey("export_folder_uri")
+        private val KEY_EXPORT_FOLDER_LABEL = stringPreferencesKey("export_folder_label")
         private val KEY_WAVE_FEEDBACK_JSON = stringPreferencesKey("wave_feedback_json")
         private val KEY_EQ_ENABLED = booleanPreferencesKey("eq_enabled")
         private val KEY_EQ_PRESET = stringPreferencesKey("eq_preset")

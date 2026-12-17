@@ -253,7 +253,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshCacheSize()
         observeSearchQueries()
         observeWaveAutoRefill()
-        loadHomeChart()
+        loadHomeContent()
         viewModelScope.launch {
             playbackManager.notices.collect { notice ->
                 showMessage(notice)
@@ -300,13 +300,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     val queueSnapshot = playbackManager.state.value.queue
                     val excludeIds = queueSnapshot.asSequence().map { it.id }.toSet()
-                    val seedYandexId = queueSnapshot.lastOrNull { !it.yandexId.isNullOrBlank() }?.yandexId
+                    val recentArtists = queueSnapshot.takeLast(6).map { it.artist }.filter { it.isNotBlank() }
 
                     waveRefillJob = viewModelScope.launch {
                         repository.buildWaveQueue(
                             tuning = _homeState.value.waveTuning,
                             excludeTrackIds = excludeIds,
-                            rotorSeedTrackId = seedYandexId
+                            recentArtists = recentArtists
                         ).onSuccess { moreTracks ->
                             if (_homeState.value.isWaveQueueActive) {
                                 playbackManager.appendToQueue(moreTracks)
@@ -699,17 +699,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Home Screen: "Моя волна", Chart, Mixes & Artist Radio ---
 
-    fun loadHomeChart(forceRefresh: Boolean = false) {
+    fun loadHomeContent(forceRefresh: Boolean = false) {
         if (_homeState.value.isChartLoading) return
-        if (!forceRefresh && _homeState.value.chartTracks.isNotEmpty()) return
+        if (!forceRefresh && _homeState.value.chartTracks.isNotEmpty() && _homeState.value.mixes.size > 5) return
         viewModelScope.launch {
             _isOnline.value = repository.isNetworkAvailable()
             _homeState.update { it.copy(isChartLoading = true, chartError = null) }
-            repository.fetchTrendingChart()
-                .onSuccess { tracks ->
+            repository.loadHomeContent(forceRefresh = forceRefresh)
+                .onSuccess { bundle ->
                     _homeState.update {
                         it.copy(
-                            chartTracks = tracks,
+                            mixes = bundle.mixes.ifEmpty { it.mixes },
+                            chartTracks = bundle.chartTracks,
                             isChartLoading = false,
                             chartError = null
                         )
@@ -725,6 +726,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
         }
     }
+
+    fun loadHomeChart(forceRefresh: Boolean = false) = loadHomeContent(forceRefresh = forceRefresh)
+
+    suspend fun resolveHomeMixTracks(mix: HomeMixCard): Result<List<Track>> =
+        repository.loadMixTracks(mix)
 
     fun openArtistProfile(artistName: String) {
         val clean = artistName.trim()
@@ -1228,6 +1234,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    fun setUseYandexRotor(enabled: Boolean) = viewModelScope.launch {
+        repository.settingsStore.setUseYandexRotor(enabled)
+        showMessage(
+            if (enabled) "Яндекс Ротор включён в Моей волне"
+            else "Яндекс Ротор отключён — чистая вкус-волна"
+        )
+    }
+
+    fun setExportFolder(uri: String?, label: String) = viewModelScope.launch {
+        repository.settingsStore.setExportFolder(uri, label)
+        showMessage(if (uri.isNullOrBlank()) "Папка экспорта сброшена" else "Папка экспорта: $label")
+    }
+
+    fun exportTrack(track: Track) = viewModelScope.launch {
+        showMessage("Сохраняем MP3 и обложку «${track.title}»…")
+        val s = settings.value
+        com.example.data.repository.TrackExportHelper.exportTrack(
+            context = app,
+            track = track,
+            exportFolderUri = s.exportFolderUri,
+            exportFolderLabel = s.exportFolderLabel
+        ).onSuccess {
+            showMessage("Сохранено: ${it.audioFileName} (${it.folderLabel})")
+        }.onFailure { err ->
+            showMessage(err.message ?: "Не удалось экспортировать трек")
+        }
+    }
+
     fun setYoutubeBypassEnabled(enabled: Boolean) = viewModelScope.launch {
         repository.settingsStore.setYoutubeBypassEnabled(enabled)
         showMessage(
@@ -1271,12 +1305,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             showMessage("Ищем версию без цензуры (18+)…")
             repository.resolveUncensoredStream(track).onSuccess {
-                val queue = pb.queue.ifEmpty { listOf(track) }
-                val idx = pb.currentIndex.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
-                playbackManager.playQueue(queue, idx)
+                val baseQueue = pb.queue.ifEmpty { listOf(track) }
+                val idx = pb.currentIndex.coerceIn(0, (baseQueue.size - 1).coerceAtLeast(0))
+                val cleanedQueue = baseQueue.mapIndexed { i, t ->
+                    if (i == idx || t.id == track.id) t.copy(localFilePath = null) else t
+                }
+                playbackManager.playQueue(cleanedQueue, idx)
                 showMessage("Включена версия без цензуры")
-            }.onFailure {
-                showMessage("Не удалось найти версию без цензуры")
+            }.onFailure { err ->
+                showMessage(err.message ?: "Не удалось найти версию без цензуры")
             }
         }
     }
