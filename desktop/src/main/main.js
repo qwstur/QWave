@@ -1218,6 +1218,7 @@ function registerIpcHandlers() {
   ipcMain.handle('stream:resolve', (_e, track, opts) => streaming.resolveStreamForTrack(track, opts));
   ipcMain.handle('wave:createSession', (_e, opts) => streaming.createRotorSession(opts));
   ipcMain.handle('wave:sessionTracks', (_e, opts) => streaming.fetchRotorSessionTracks(opts));
+  ipcMain.handle('wave:smartTracks', (_e, opts) => streaming.fetchSmartWaveTracks(opts));
   ipcMain.handle('wave:sendFeedback', (_e, opts) => streaming.sendRotorFeedback(opts));
   ipcMain.handle('stream:findUncensored', async (_e, track) => {
     const resolved = await streaming.resolveUncensoredForTrack(track);

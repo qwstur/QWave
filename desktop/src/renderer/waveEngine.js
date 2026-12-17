@@ -12,7 +12,7 @@ export function isBlockedMadkidTrack(track) {
   return MADKID_RE.test(text);
 }
 
-const PHONK_RE = /(phonk|фонк|drift|дрифт|cowbell|memphis|lxst|kordhell|dvrst|hensonn|moondeity|ghostface\s*playa|kslv|mupp|raizhell|pharmacist|shadxwbxrn|interworld|dxrk|zwe1hvndxr|hxlxst|automotivo|montagem)/i;
+const PHONK_RE = /(phonk|фонк|drift|дрифт|cowbell|memphis|lxst|kordhell|dvrst|hensonn|moondeity|ghostface\s*playa|kslv|mupp|raizhell|pharmacist|shadxwbxrn|interworld|dxrk|zwe1hvndxr|hxlxst|automotivo|montagem|brazilian\s*funk|funk\s+(?:ultra|super|slowed|do\s+bounce)|\bmtg\b)/i;
 
 export function isBlockedPhonkTrack(track) {
   if (!track) return false;
@@ -43,9 +43,37 @@ export function extractGenreTags(track) {
 
 function splitArtists(artistStr) {
   return String(artistStr || '')
-    .split(/,|&|feat\.?|ft\.?/i)
+    .split(/,|&|feat\.?|ft\.?|x\b/i)
     .map(s => s.trim())
     .filter(s => s.length >= 2 && s.toLowerCase() !== 'неизвестный исполнитель');
+}
+
+function normArtistKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function extractTrackArtistKeys(t) {
+  const keys = new Set();
+  for (const a of splitArtists(t?.artist)) {
+    const k = normArtistKey(a);
+    if (k && k !== 'youtube' && k !== 'youtube music' && k !== 'soundcloud' && k !== 'hitmo' && k !== 'audius') {
+      keys.add(k);
+    }
+  }
+  // Catch reupload accounts whose artist field is the uploader name and real artist is in "Artist - Title"
+  const titleStr = String(t?.title || '');
+  const dashMatch = titleStr.match(/^([^—–\-|]{2,40})\s*[—–\-]\s+.+/);
+  if (dashMatch && dashMatch[1]) {
+    for (const a of splitArtists(dashMatch[1])) {
+      const k = normArtistKey(a);
+      if (k && k.length >= 2) keys.add(k);
+    }
+  }
+  return [...keys];
 }
 
 function normTrackKey(t) {
@@ -104,15 +132,7 @@ function buildWaveQueries(profile, waveConfig) {
     : '';
 
   const queries = [];
-  const shuffledArtists = [...profile.topArtists].sort(() => Math.random() - 0.5);
-
-  // Sample different artists on each run from across the whole library taste pool
-  for (const artist of shuffledArtists.slice(0, 2)) {
-    const suffix = moodHint || (Math.random() < 0.5 ? 'music' : '');
-    queries.push([artist, suffix].filter(Boolean).join(' ').trim());
-  }
-
-  // Rotate across inferred genres (never picking phonk if blockPhonk is enabled)
+  // Rotate across inferred genres/mood only as fallback (never raw artist queries that flood bootlegs/reuploads)
   const allowedGenres = (profile.topGenres || []).filter(tag => !(waveConfig.blockPhonk && tag === 'phonk'));
   const shuffledGenres = [...allowedGenres].sort(() => Math.random() - 0.5);
   for (const gTag of shuffledGenres.slice(0, 2)) {
@@ -135,7 +155,7 @@ function buildWaveQueries(profile, waveConfig) {
   if (!cleaned.length) {
     cleaned.push('популярная музыка хиты 2025', 'top hits indie electronic');
   }
-  return cleaned.slice(0, 5);
+  return cleaned.slice(0, 3);
 }
 
 function filterByLanguage(tracks, language) {
@@ -147,17 +167,27 @@ function filterByLanguage(tracks, language) {
 function interleaveWithoutArtistClumping(tracks) {
   const pool = [...tracks];
   const out = [];
-  let lastArtist = '';
+  const recentWindow = [];
 
   while (pool.length) {
     let pickIdx = pool.findIndex(t => {
-      const first = (splitArtists(t.artist)[0] || '').toLowerCase();
-      return !first || first !== lastArtist;
+      const keys = extractTrackArtistKeys(t);
+      return !keys.length || !keys.some(k => recentWindow.includes(k));
     });
+    if (pickIdx < 0) {
+      const last = recentWindow[recentWindow.length - 1] || '';
+      pickIdx = pool.findIndex(t => {
+        const keys = extractTrackArtistKeys(t);
+        return !keys.length || !keys.includes(last);
+      });
+    }
     if (pickIdx < 0) pickIdx = 0;
     const [picked] = pool.splice(pickIdx, 1);
     out.push(picked);
-    lastArtist = (splitArtists(picked.artist)[0] || '').toLowerCase();
+    for (const k of extractTrackArtistKeys(picked)) {
+      recentWindow.push(k);
+    }
+    while (recentWindow.length > 4) recentWindow.shift();
   }
   return out;
 }
@@ -177,6 +207,9 @@ export async function generateWaveTracks({
   likedTracks = [],
   rotorTracks = [],
   rotorPromise = null,
+  smartRadioTracks = [],
+  smartRadioPromise = null,
+  recentArtists = [],
   waveFeedback = {},
   waveConfig = {},
   excludeIds = new Set(),
@@ -201,7 +234,7 @@ export async function generateWaveTracks({
   const likedKeySet = new Set(likedTracks.map(normTrackKey).filter(Boolean));
   const isExcludedByLike = (t) => cfg.excludeLiked && (likedIdSet.has(t?.id) || likedKeySet.has(normTrackKey(t)) || !!t?.isLiked);
   const isShortPreview = (t) => Number(t?.durationMs || 0) > 0 && Number(t.durationMs) < 45_000;
-  const isLongMixOrPodcast = (t) => Number(t?.durationMs || 0) > 600_000 || /\b(?:dj\s*mix|megamix|continuous\s*mix|full\s*album|mix\s+by|live\s+set|podcast)\b/i.test(String(t?.title || ''));
+  const isLongMixOrPodcast = (t) => Number(t?.durationMs || 0) > 600_000 || /\b(?:dj\s*mix|megamix|continuous\s*mix|full\s*album|mix\s+by|live\s+set|podcast|type\s+beat|ai\s+cover)\b|сниппет|минус|караоке/i.test(String(t?.title || ''));
   const isMadkidFiltered = (t) => cfg.blockMadkid && isBlockedMadkidTrack(t);
   const isPhonkFiltered = (t) => cfg.blockPhonk && isBlockedPhonkTrack(t);
   const isSkipCooldown = (t) => {
@@ -224,34 +257,60 @@ export async function generateWaveTracks({
   const seedKeys = new Set(baseSeed.map(normTrackKey));
   const usedIds = new Set(excludeIds);
   const usedKeys = new Set();
+  const globalArtistCounts = new Map();
+  for (const rawArt of (recentArtists || [])) {
+    const k = normArtistKey(rawArt);
+    if (k) globalArtistCounts.set(k, Math.max(1, globalArtistCounts.get(k) || 0));
+  }
+
+  const canAcceptArtist = (t, maxPerArtist = 1) => {
+    const keys = extractTrackArtistKeys(t);
+    if (!keys.length) return true;
+    return keys.every(k => (globalArtistCounts.get(k) || 0) < maxPerArtist);
+  };
+  const recordAccepted = (t) => {
+    usedIds.add(t.id);
+    usedKeys.add(normTrackKey(t));
+    for (const k of extractTrackArtistKeys(t)) {
+      globalArtistCounts.set(k, (globalArtistCounts.get(k) || 0) + 1);
+    }
+  };
 
   const anchorsCount = cfg.excludeLiked
     ? 0
     : cfg.novelty === 'familiar'
-      ? Math.ceil(targetSize * 0.55)
+      ? Math.ceil(targetSize * 0.45)
       : cfg.novelty === 'discovery'
-        ? Math.max(1, Math.floor(targetSize * 0.05))
-        : Math.ceil(targetSize * 0.18);
+        ? 0
+        : Math.ceil(targetSize * 0.14);
 
-  const availableAnchors = langSeed.filter(t => !usedIds.has(t.id) && isAllowedCandidate(t));
-  const chosenAnchors = pickRandomSubset(availableAnchors, anchorsCount);
-  for (const t of chosenAnchors) {
-    usedIds.add(t.id);
-    usedKeys.add(normTrackKey(t));
+  const chosenAnchors = [];
+  if (anchorsCount > 0) {
+    const availableAnchors = pickRandomSubset(langSeed.filter(t => !usedIds.has(t.id) && isAllowedCandidate(t)), anchorsCount * 3);
+    for (const t of availableAnchors) {
+      if (chosenAnchors.length >= anchorsCount) break;
+      if (usedIds.has(t.id) || usedKeys.has(normTrackKey(t))) continue;
+      if (!canAcceptArtist(t, 1)) continue;
+      recordAccepted(t);
+      chosenAnchors.push(t);
+    }
   }
 
   const rotorAccepted = [];
-  const acceptRotorList = (list) => {
-    for (const rTrack of filterByLanguage(list || [], cfg.language)) {
-      if (!isAllowedCandidate(rTrack)) continue;
-      const key = normTrackKey(rTrack);
-      if (usedIds.has(rTrack.id) || usedKeys.has(key)) continue;
-      usedIds.add(rTrack.id);
-      usedKeys.add(key);
-      rotorAccepted.push(rTrack);
+  const acceptDistinctList = (list, outArr, maxPerArtist = 1) => {
+    for (const item of filterByLanguage(list || [], cfg.language)) {
+      if (!isAllowedCandidate(item)) continue;
+      const key = normTrackKey(item);
+      if (usedIds.has(item.id) || usedKeys.has(key)) continue;
+      if (!canAcceptArtist(item, maxPerArtist)) continue;
+      recordAccepted(item);
+      outArr.push(item);
     }
   };
-  acceptRotorList(rotorTracks);
+  acceptDistinctList(rotorTracks, rotorAccepted, 1);
+
+  const radioAccepted = [];
+  acceptDistinctList(smartRadioTracks, radioAccepted, 1);
 
   const discovered = [];
   const scoreAndAcceptOnline = (rawList) => {
@@ -262,8 +321,6 @@ export async function generateWaveTracks({
       const key = normTrackKey(cand);
       if (usedIds.has(cand.id) || usedKeys.has(key)) continue;
       if (cfg.novelty === 'discovery' && seedKeys.has(key)) continue;
-      usedIds.add(cand.id);
-      usedKeys.add(key);
 
       let score = Math.random() * 4.5;
       for (const g of extractGenreTags(cand)) {
@@ -277,12 +334,11 @@ export async function generateWaveTracks({
       scoredCandidates.push({ cand, score });
     }
     scoredCandidates.sort((a, b) => b.score - a.score);
-    const artistCount = new Map();
     for (const { cand } of scoredCandidates) {
-      const primary = (splitArtists(cand.artist)[0] || '').toLowerCase();
-      const cnt = artistCount.get(primary) || 0;
-      if (primary && cnt >= 2) continue;
-      if (primary) artistCount.set(primary, cnt + 1);
+      const key = normTrackKey(cand);
+      if (usedIds.has(cand.id) || usedKeys.has(key)) continue;
+      if (!canAcceptArtist(cand, 1)) continue;
+      recordAccepted(cand);
       discovered.push(cand);
     }
   };
@@ -292,71 +348,103 @@ export async function generateWaveTracks({
 
   const tryEmitEarly = (force = false) => {
     if (initialEmitted || typeof onInitialReady !== 'function') return;
-    const poolSoFar = [...rotorAccepted, ...discovered, ...chosenAnchors].filter(t => t && !emittedIds.has(t.id));
+    // Prefer official Yandex Rotor or Smart Radio tracks; never emit fallback search junk before radio resolves
+    const primaryPool = [...rotorAccepted, ...radioAccepted].filter(t => t && !emittedIds.has(t.id));
+    const poolSoFar = (primaryPool.length >= 4 || force)
+      ? [...primaryPool, ...chosenAnchors, ...(force ? discovered : [])].filter(t => t && !emittedIds.has(t.id))
+      : [];
     if (poolSoFar.length >= 6 || (force && poolSoFar.length >= 1)) {
       initialEmitted = true;
       const takeNow = poolSoFar.slice(0, targetSize);
       for (const t of takeNow) emittedIds.add(t.id);
-      const initialWave = interleaveWithoutArtistClumping(pickRandomSubset(takeNow, takeNow.length));
+      const initialWave = interleaveWithoutArtistClumping(takeNow);
       onInitialReady(initialWave);
     }
   };
 
-  if (rotorAccepted.length >= 6) {
+  if (rotorAccepted.length + radioAccepted.length >= 6) {
     tryEmitEarly(false);
   }
 
-  const pendingTasks = [];
+  // Wait for Yandex Rotor & Smart Taste Radio first so real Wave recommendations win cleanly
+  const primaryTasks = [];
   if (!offlineOnly && rotorPromise && typeof rotorPromise.then === 'function') {
-    pendingTasks.push(
-      Promise.resolve(rotorPromise)
-        .then((session) => {
-          acceptRotorList(session?.tracks || []);
-          tryEmitEarly(false);
-        })
-        .catch(() => {})
+    primaryTasks.push(
+      Promise.race([
+        Promise.resolve(rotorPromise),
+        new Promise(r => setTimeout(() => r(null), 3200))
+      ]).then((session) => {
+        acceptDistinctList(session?.tracks || [], rotorAccepted, 1);
+      }).catch(() => {})
+    );
+  }
+  if (!offlineOnly && smartRadioPromise && typeof smartRadioPromise.then === 'function') {
+    primaryTasks.push(
+      Promise.race([
+        Promise.resolve(smartRadioPromise),
+        new Promise(r => setTimeout(() => r([]), 3800))
+      ]).then((tracks) => {
+        acceptDistinctList(tracks || [], radioAccepted, 1);
+      }).catch(() => {})
     );
   }
 
-  if (!offlineOnly && typeof fetchOnlineFn === 'function') {
-    const queries = buildWaveQueries(profile, cfg);
-    for (const q of queries) {
-      pendingTasks.push(
-        Promise.resolve(fetchOnlineFn(q))
-          .then((list) => {
-            scoreAndAcceptOnline(list);
-            tryEmitEarly(false);
-          })
-          .catch(() => {})
-      );
+  if (primaryTasks.length) {
+    await Promise.allSettled(primaryTasks);
+    // Keep Yandex Rotor pure when Yandex returned real tracks; otherwise use Smart Radio
+    if (rotorAccepted.length >= 5 || radioAccepted.length >= 6) {
+      tryEmitEarly(false);
     }
   }
 
-  if (pendingTasks.length) {
-    const graceTimer = typeof onInitialReady === 'function'
-      ? setTimeout(() => tryEmitEarly(true), 950)
-      : null;
-    await Promise.allSettled(pendingTasks);
-    if (graceTimer) clearTimeout(graceTimer);
+  // Only run genre/mood search fallback if primary Yandex Rotor + Smart Radio didn't fill targetSize
+  const currentTotal = rotorAccepted.length + radioAccepted.length + chosenAnchors.length;
+  if (!offlineOnly && typeof fetchOnlineFn === 'function' && currentTotal < targetSize) {
+    const queries = buildWaveQueries(profile, cfg);
+    const searchTasks = queries.map(q =>
+      Promise.resolve(fetchOnlineFn(q))
+        .then((list) => {
+          scoreAndAcceptOnline(list);
+          if (!initialEmitted && (rotorAccepted.length + radioAccepted.length + discovered.length >= 6)) {
+            tryEmitEarly(true);
+          }
+        })
+        .catch(() => {})
+    );
+    await Promise.race([
+      Promise.allSettled(searchTasks),
+      new Promise(r => setTimeout(r, 2500))
+    ]);
   }
 
   const remainingRotor = rotorAccepted.filter(t => !emittedIds.has(t.id));
+  const remainingRadio = radioAccepted.filter(t => !emittedIds.has(t.id));
   const remainingDiscovered = discovered.filter(t => !emittedIds.has(t.id));
   const remainingAnchors = chosenAnchors.filter(t => !emittedIds.has(t.id));
 
   const targetRemaining = Math.max(0, targetSize - emittedIds.size);
-  const pickedDiscovered = remainingDiscovered.slice(0, Math.max(0, targetRemaining - remainingRotor.length - remainingAnchors.length));
-  const combined = [...remainingRotor, ...pickedDiscovered, ...remainingAnchors];
+  // Keep official Yandex Rotor wave pure when Yandex returned real tracks
+  const combined = rotorAccepted.length >= 5
+    ? [...remainingRotor]
+    : [...remainingRotor, ...remainingRadio];
+  if (combined.length < targetRemaining && rotorAccepted.length < 5) {
+    combined.push(...remainingAnchors.slice(0, targetRemaining - combined.length));
+  }
+  if (combined.length < targetRemaining) {
+    combined.push(...remainingDiscovered.slice(0, targetRemaining - combined.length));
+  }
 
   if (!initialEmitted && combined.length < targetSize) {
+    // Allow up to 2 per artist only if still short of targetSize
+    acceptDistinctList(rotorTracks, combined, 2);
+    acceptDistinctList(smartRadioTracks, combined, 2);
     const extraPool = filterByLanguage([...baseSeed, ...fallbackTracks], cfg.language)
-      .filter(t => !usedIds.has(t.id) && !usedKeys.has(normTrackKey(t)) && isAllowedCandidate(t));
+      .filter(t => !usedIds.has(t.id) && !usedKeys.has(normTrackKey(t)) && isAllowedCandidate(t) && canAcceptArtist(t, 2));
     for (const extra of pickRandomSubset(extraPool, targetSize - combined.length)) {
-      usedIds.add(extra.id);
-      usedKeys.add(normTrackKey(extra));
+      recordAccepted(extra);
       combined.push(extra);
     }
   }
 
-  return interleaveWithoutArtistClumping(pickRandomSubset(combined, combined.length));
+  return interleaveWithoutArtistClumping(combined.slice(0, targetRemaining));
 }

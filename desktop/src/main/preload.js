@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('qwsturs', {
   resolveStream: (track, opts) => ipcRenderer.invoke('stream:resolve', track, opts),
   createWaveSession: (opts) => ipcRenderer.invoke('wave:createSession', opts),
   fetchWaveSessionTracks: (opts) => ipcRenderer.invoke('wave:sessionTracks', opts),
+  fetchSmartWaveTracks: (opts) => ipcRenderer.invoke('wave:smartTracks', opts),
   sendWaveFeedback: (opts) => ipcRenderer.invoke('wave:sendFeedback', opts),
   findUncensoredStream: (track) => ipcRenderer.invoke('stream:findUncensored', track),
   invalidateStream: (trackId) => ipcRenderer.invoke('stream:invalidate', trackId),

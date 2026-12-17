@@ -439,14 +439,29 @@ async function startMyWave(overridePlaylistId = undefined) {
         novelty: waveCfg.novelty || 'balanced',
         language: waveCfg.language || 'all'
       }).then((sess) => {
-        state.rotorSessionId = sess?.radioSessionId || null;
-        state.rotorBatchId = sess?.batchId || null;
+        const hasTracks = Array.isArray(sess?.tracks) && sess.tracks.length > 0;
+        state.rotorSessionId = hasTracks ? (sess?.radioSessionId || null) : null;
+        state.rotorBatchId = hasTracks ? (sess?.batchId || null) : null;
         return sess;
       }).catch(() => null);
     } else {
       state.rotorSessionId = null;
       state.rotorBatchId = null;
     }
+
+    const safeWaveSeeds = (seedTracks.length ? seedTracks : fallbackTracks).filter(t =>
+      !(state.settings.blockMadkidEnabled && isBlockedMadkidTrack(t)) &&
+      !(state.settings.blockPhonkEnabled && isBlockedPhonkTrack(t))
+    );
+    const smartRadioPromise = !state.settings.offlineModeOnly
+      ? window.qwsturs.fetchSmartWaveTracks({
+          seedTracks: safeWaveSeeds.length ? safeWaveSeeds : (seedTracks.length ? seedTracks : fallbackTracks),
+          mood: waveCfg.mood || 'default',
+          novelty: waveCfg.novelty || 'balanced',
+          language: waveCfg.language || 'all',
+          limit: 36
+        }).catch(() => [])
+      : null;
 
     if (!state.previousWaveIds) state.previousWaveIds = [];
     if (state.isWaveMode && state.queue.length) {
@@ -460,6 +475,7 @@ async function startMyWave(overridePlaylistId = undefined) {
       ...state.recentTracks.slice(0, 25).map(t => t.id),
       ...state.previousWaveIds
     ]);
+    const recentArtists = state.recentTracks.slice(0, 4).map(t => t?.artist).filter(Boolean);
 
     let startedEarly = false;
     const onInitialReady = (initialWave) => {
@@ -484,6 +500,8 @@ async function startMyWave(overridePlaylistId = undefined) {
       fallbackTracks,
       likedTracks: state.likedTracks,
       rotorPromise,
+      smartRadioPromise,
+      recentArtists,
       waveFeedback,
       waveConfig: {
         ...waveCfg,
@@ -557,11 +575,28 @@ async function maybeExtendWaveQueue() {
         if (nextBatch.batchId) state.rotorBatchId = nextBatch.batchId;
       }
     }
+    let smartRadioMore = [];
+    if (!state.settings.offlineModeOnly && !rotorMore.length) {
+      const radioSeeds = [...state.queue.slice(-4), ...seedTracks].filter(t =>
+        !(state.settings.blockMadkidEnabled && isBlockedMadkidTrack(t)) &&
+        !(state.settings.blockPhonkEnabled && isBlockedPhonkTrack(t))
+      );
+      smartRadioMore = await window.qwsturs.fetchSmartWaveTracks({
+        seedTracks: radioSeeds.length ? radioSeeds : [...state.queue.slice(-4), ...seedTracks],
+        mood: waveCfg.mood || 'default',
+        novelty: waveCfg.novelty || 'balanced',
+        language: waveCfg.language || 'all',
+        limit: 24
+      }).catch(() => []);
+    }
+    const recentArtists = state.queue.slice(-6).map(t => t?.artist).filter(Boolean);
     const more = await generateWaveTracks({
       seedTracks,
       fallbackTracks: [...state.likedTracks, ...state.chartTracks, ...state.localTracks],
       likedTracks: state.likedTracks,
       rotorTracks: rotorMore,
+      smartRadioTracks: smartRadioMore,
+      recentArtists,
       waveFeedback,
       waveConfig: {
         ...waveCfg,

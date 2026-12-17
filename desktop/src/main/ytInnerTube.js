@@ -380,6 +380,73 @@ class YtInnerTubeClient {
       }
     });
   }
+
+  async getRadioTracks(videoId, limit = 24) {
+    if (!videoId) return [];
+    try {
+      const resp = await this.fetchWithTimeout('https://music.youtube.com/youtubei/v1/next?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'User-Agent': WEB_UA,
+          Origin: 'https://music.youtube.com',
+          Referer: 'https://music.youtube.com/',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          videoId,
+          playlistId: `RDAMVM${videoId}`,
+          isAudioOnly: true,
+          context: { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00', hl: 'ru', gl: 'RU' } }
+        })
+      }, 3200);
+      if (!resp.ok) return [];
+      const json = await resp.json();
+      const out = [];
+      const seen = new Set();
+      const walk = (node) => {
+        if (!node || typeof node !== 'object' || out.length >= limit) return;
+        if (node.playlistPanelVideoRenderer) {
+          const p = node.playlistPanelVideoRenderer;
+          const vid = p.videoId;
+          const title = extractRunsText(p.title);
+          if (vid && title && !seen.has(vid)) {
+            seen.add(vid);
+            const runs = p.longBylineText?.runs || p.shortBylineText?.runs || [];
+            const parts = runs.map(r => String(r?.text || '').trim()).filter(t => t && t !== '•' && t !== '·');
+            const durFromRun = [...parts].reverse().find(x => /^(?:\d+:)?\d{1,2}:\d{2}$/.test(x));
+            const lengthText = extractRunsText(p.lengthText) || durFromRun || '';
+            const artist = parts.filter(x => x !== durFromRun && !/^\d{4}$/.test(x) && !/^(?:views|просмотр)/i.test(x))[0] || 'YouTube Music';
+            out.push({
+              id: `yt_${vid}`,
+              youtubeVideoId: vid,
+              title,
+              artist,
+              album: 'Моя волна',
+              durationMs: parseDurationTextMs(lengthText),
+              coverUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+              source: 'INNERTUBE'
+            });
+          }
+          return;
+        }
+        if (Array.isArray(node)) {
+          for (const item of node) {
+            if (out.length >= limit) break;
+            walk(item);
+          }
+        } else {
+          for (const val of Object.values(node)) {
+            if (out.length >= limit) break;
+            if (val && typeof val === 'object') walk(val);
+          }
+        }
+      };
+      walk(json);
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
 }
 
 module.exports = { YtInnerTubeClient };

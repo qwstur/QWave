@@ -2384,6 +2384,9 @@ class StreamingEngine {
         }
       }
 
+      if (!tracks.length) {
+        return { radioSessionId: null, batchId: null, tracks: [] };
+      }
       return {
         radioSessionId,
         batchId,
@@ -2392,6 +2395,71 @@ class StreamingEngine {
     } catch (_) {
       return null;
     }
+  }
+
+  async fetchSmartWaveTracks({ seedTracks = [], mood = 'default', novelty = 'balanced', language = 'all', limit = 36 } = {}) {
+    const candidates = Array.isArray(seedTracks) ? seedTracks.filter(t => t && t.title) : [];
+    if (!candidates.length) return [];
+
+    // Pick diverse artists across seeds (language-matching first if ru/intl filter active)
+    const cyrRe = /[а-яё]/i;
+    let pool = candidates;
+    if (language === 'ru') {
+      const ruPool = candidates.filter(t => cyrRe.test(`${t.title} ${t.artist}`));
+      if (ruPool.length >= 3) pool = ruPool;
+    } else if (language === 'intl') {
+      const intlPool = candidates.filter(t => !cyrRe.test(`${t.title} ${t.artist}`));
+      if (intlPool.length >= 3) pool = intlPool;
+    }
+
+    const shuffled = [...pool].sort(() => Math.random() - 0.5);
+    const chosenSeeds = [];
+    const usedArtists = new Set();
+    // Prefer seeds with known youtubeVideoId first, or resolve missing ones
+    const ordered = [
+      ...shuffled.filter(t => !!t.youtubeVideoId),
+      ...shuffled.filter(t => !t.youtubeVideoId)
+    ];
+    for (const s of ordered) {
+      const primary = cleanArtist(s.artist).toLowerCase();
+      if (primary && usedArtists.has(primary)) continue;
+      if (primary) usedArtists.add(primary);
+      chosenSeeds.push(s);
+      if (chosenSeeds.length >= 4) break;
+    }
+    if (!chosenSeeds.length) chosenSeeds.push(...shuffled.slice(0, 3));
+
+    const videoIds = (
+      await Promise.all(
+        chosenSeeds.map(async (t) => {
+          if (t.youtubeVideoId) return t.youtubeVideoId;
+          const cleanT = cleanTitle(t.title);
+          const cleanA = cleanArtist(t.artist);
+          return this.innerTube.findBestVideoId(t.artist, t.title, cleanA, cleanT, t.durationMs).catch(() => null);
+        })
+      )
+    ).filter(Boolean);
+
+    const uniqueVids = [...new Set(videoIds)].slice(0, 4);
+    if (!uniqueVids.length) return [];
+
+    const lists = await Promise.all(
+      uniqueVids.map(vid => this.innerTube.getRadioTracks(vid, 20).catch(() => []))
+    );
+
+    // Round-robin interleave across all seed radio lists so artists don't clump
+    const interleaved = [];
+    const seenIds = new Set();
+    const maxLen = Math.max(0, ...lists.map(l => l.length));
+    for (let i = 0; i < maxLen && interleaved.length < limit * 2; i++) {
+      for (const list of lists) {
+        const item = list[i];
+        if (!item || !item.id || seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+        interleaved.push(this.store.annotateTrackWithOfflineState(item));
+      }
+    }
+    return interleaved.slice(0, limit);
   }
 
   async fetchRotorSessionTracks({ radioSessionId, queueTrackIds = [] } = {}) {
