@@ -61,6 +61,26 @@ class StreamingEngine {
     this.scClientIdTs = 0;
     this.scClientIdNegUntil = 0;
     this.inFlightScClientId = null;
+    this._scCacheFile = null;
+    try {
+      const cacheDir = this.store.getStreamCacheDir?.();
+      if (cacheDir) {
+        this._scCacheFile = path.join(path.dirname(cacheDir), 'sc_client_id.json');
+        if (fs.existsSync(this._scCacheFile)) {
+          const saved = JSON.parse(fs.readFileSync(this._scCacheFile, 'utf8'));
+          if (saved?.id && Date.now() - Number(saved.ts || 0) < 12 * 3600_000) {
+            this.scClientId = saved.id;
+            this.scClientIdTs = Number(saved.ts);
+          }
+        }
+      }
+    } catch (_) {}
+    if (!this.scClientId) {
+      // Seed with last-known public client_id for instant first-launch playback while refreshing asynchronously
+      this.scClientId = '7TU25ksePHAUljYcNwlDpH2HcSuW6ILQ';
+      this.scClientIdTs = Date.now() - 10 * 3600_000;
+      setTimeout(() => { this.getSoundCloudClientId(true).catch(() => {}); }, 250);
+    }
   }
 
   getYandexOAuthUrl() {
@@ -207,10 +227,21 @@ class StreamingEngine {
 
   async _fetchAudioStreamResponse(candidate, extraHeaders = {}, signal = undefined) {
     const hdrs = { 'User-Agent': WEB_UA, ...(candidate.headers || {}), ...(extraHeaders || {}) };
-    const makeTimedSignal = (ms) => {
-      const tSig = AbortSignal.timeout(ms);
-      if (signal && typeof AbortSignal.any === 'function') return AbortSignal.any([signal, tSig]);
-      return tSig;
+    // Only abort on initial connect/headers hang; do NOT abort active body streaming mid-download
+    const fetchHeadersOnly = async (fn, ms) => {
+      const connectCtrl = new AbortController();
+      const onExtAbort = () => connectCtrl.abort();
+      if (signal) {
+        if (signal.aborted) throw new Error('Aborted');
+        signal.addEventListener('abort', onExtAbort, { once: true });
+      }
+      const timer = setTimeout(() => connectCtrl.abort(), ms);
+      try {
+        return await fn(connectCtrl.signal);
+      } finally {
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onExtAbort);
+      }
     };
     if (candidate.usedProxyUrl) {
       try {
@@ -220,13 +251,19 @@ class StreamingEngine {
     }
     let resp = null;
     try {
-      resp = await appFetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal: makeTimedSignal(6500) });
+      resp = await fetchHeadersOnly(
+        (sig) => appFetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal: sig }),
+        14_000
+      );
     } catch (_) {
       resp = null;
     }
     if (!resp || (!resp.ok && resp.status >= 400)) {
       try {
-        resp = await globalThis.fetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal: makeTimedSignal(6500) });
+        resp = await fetchHeadersOnly(
+          (sig) => globalThis.fetch(candidate.audioUrl, { headers: hdrs, redirect: 'follow', signal: sig }),
+          12_000
+        );
       } catch (_) {
         resp = null;
       }
@@ -880,7 +917,13 @@ class StreamingEngine {
       const headers = { 'X-Yandex-Music-Client': YANDEX_CLIENT_HEADER, 'Accept-Language': 'ru' };
       if (token) headers.Authorization = `OAuth ${token}`;
       const resp = await this.fetchWithTimeout(`${YANDEX_BASE}/users/${ownerUid}/playlists/${kind}`, { headers }, 8000);
-      if (!resp.ok) return [];
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return [];
+      }
       const json = await resp.json();
       const tracksArr = json?.result?.tracks || [];
       const out = [];
@@ -967,7 +1010,13 @@ class StreamingEngine {
       if (token) headers.Authorization = `OAuth ${token}`;
       const url = `${YANDEX_BASE}/search?text=${encodeURIComponent(query)}&type=track&page=0&nococrrect=false`;
       const resp = await this.fetchWithTimeout(url, { headers }, 3800);
-      if (!resp.ok) return [];
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return [];
+      }
       const json = await resp.json();
       const results = json?.result?.tracks?.results || [];
       return results.slice(0, limit).map(t => parseYandexTrack(t, false)).filter(Boolean);
@@ -1120,7 +1169,13 @@ class StreamingEngine {
     return raceFirstNonEmpty(SAAVN_HOSTS, async (host) => {
       try {
         const resp = await this.fetchWithTimeout(`${host}/api/search/songs?query=${encoded}&limit=${limit}`, {}, 3800);
-        if (!resp.ok) return [];
+        if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return [];
+      }
         const json = await resp.json();
         const items = json?.data?.results || json?.results || [];
         const out = [];
@@ -1201,8 +1256,8 @@ class StreamingEngine {
   // ---------------------------------------------------------------------------
   // SoundCloud Public API v2
   // ---------------------------------------------------------------------------
-  async getSoundCloudClientId() {
-    if (this.scClientId && Date.now() - this.scClientIdTs < 6 * 3600_000) {
+  async getSoundCloudClientId(forceRefresh = false) {
+    if (!forceRefresh && this.scClientId && Date.now() - this.scClientIdTs < 6 * 3600_000) {
       return this.scClientId;
     }
     if (Date.now() < (this.scClientIdNegUntil || 0)) return null;
@@ -1210,9 +1265,9 @@ class StreamingEngine {
 
     this.inFlightScClientId = (async () => {
       try {
-        const home = await this.fetchWithTimeout('https://soundcloud.com', {}, 1700);
+        const home = await this.fetchWithTimeout('https://soundcloud.com', {}, 8000);
         if (!home.ok) {
-          this.scClientIdNegUntil = Date.now() + 180_000;
+          this.scClientIdNegUntil = Date.now() + 60_000;
           return null;
         }
         const html = await home.text();
@@ -1221,12 +1276,12 @@ class StreamingEngine {
           .slice(-5)
           .reverse();
         if (!scriptUrls.length) {
-          this.scClientIdNegUntil = Date.now() + 180_000;
+          this.scClientIdNegUntil = Date.now() + 60_000;
           return null;
         }
         const found = await raceFirstTruthy(scriptUrls, async (scriptUrl) => {
           try {
-            const jsResp = await this.fetchWithTimeout(scriptUrl, {}, 1700);
+            const jsResp = await this.fetchWithTimeout(scriptUrl, {}, 25_000);
             if (!jsResp.ok) return null;
             const js = await jsResp.text();
             const m = js.match(/client_id\s*:\s*"([a-zA-Z0-9_-]{20,40})"/);
@@ -1239,10 +1294,16 @@ class StreamingEngine {
           this.scClientId = found;
           this.scClientIdTs = Date.now();
           this.scClientIdNegUntil = 0;
+          try {
+            if (this._scCacheFile) {
+              fs.mkdirSync(path.dirname(this._scCacheFile), { recursive: true });
+              fs.writeFileSync(this._scCacheFile, JSON.stringify({ id: found, ts: this.scClientIdTs }));
+            }
+          } catch (_) {}
           return this.scClientId;
         }
       } catch (_) {}
-      this.scClientIdNegUntil = Date.now() + 180_000;
+      this.scClientIdNegUntil = Date.now() + 60_000;
       return null;
     })();
 
@@ -1281,7 +1342,13 @@ class StreamingEngine {
         {},
         2100
       );
-      if (!resp.ok) return [];
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return [];
+      }
       const json = await resp.json();
       return (json?.collection || [])
         .filter(item => {
@@ -1316,7 +1383,13 @@ class StreamingEngine {
         {},
         3800
       );
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return null;
+      }
       const json = await resp.json();
       const items = json?.collection || [];
       const ranked = items
@@ -1360,7 +1433,13 @@ class StreamingEngine {
     return raceFirstNonEmpty(PIPED_INSTANCES, async (host) => {
       try {
         const resp = await this.fetchWithTimeout(`${host}/search?q=${encoded}&filter=music_songs`, {}, 3600);
-        if (!resp.ok) return [];
+        if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return [];
+      }
         const json = await resp.json();
         const items = json?.items || [];
         return items
@@ -1390,7 +1469,13 @@ class StreamingEngine {
     return raceFirstTruthy(PIPED_INSTANCES, async (host) => {
       try {
         const resp = await this.fetchWithTimeout(`${host}/streams/${videoId}`, {}, 3800);
-        if (!resp.ok) return null;
+        if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return null;
+      }
         const json = await resp.json();
         const streams = (json?.audioStreams || []).filter(s => s.url && s.url.startsWith('http'));
         if (!streams.length) return null;
@@ -1417,7 +1502,13 @@ class StreamingEngine {
         vid = await raceFirstTruthy(INVIDIOUS_INSTANCES, async (host) => {
           try {
             const resp = await this.fetchWithTimeout(`${host}/api/v1/search?q=${q}&type=video`, {}, 3500);
-            if (!resp.ok) return null;
+            if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return null;
+      }
             const arr = await resp.json();
             return arr?.[0]?.videoId || null;
           } catch (_) { return null; }
@@ -1427,7 +1518,13 @@ class StreamingEngine {
       return raceFirstTruthy(INVIDIOUS_INSTANCES, async (host) => {
         try {
           const resp = await this.fetchWithTimeout(`${host}/api/v1/videos/${vid}`, {}, 3800);
-          if (!resp.ok) return null;
+          if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return null;
+      }
           const json = await resp.json();
           const fmts = (json?.adaptiveFormats || []).filter(f => (f.type || '').startsWith('audio/') && f.url);
           if (!fmts.length) return null;
@@ -1501,7 +1598,7 @@ class StreamingEngine {
     });
   }
 
-  _runYtDlpOnce(target, proxyUrl, durationMs, youtubeVideoId, timeoutMs, signal) {
+  _runYtDlpOnce(target, proxyUrl, durationMs, youtubeVideoId, timeoutMs, signal, extraExtractorArgs = null) {
     const args = [
       '-4',
       '--no-playlist',
@@ -1511,6 +1608,9 @@ class StreamingEngine {
       '-f', 'bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[protocol^=http]/bestaudio',
       '--print', '%(id)s\t%(ext)s\t%(duration)s\t%(http_headers)j\t%(url)s'
     ];
+    if (extraExtractorArgs) {
+      args.push('--extractor-args', extraExtractorArgs);
+    }
     if (proxyUrl) args.push('--proxy', proxyUrl);
     else args.push('--proxy', '');
     args.push(target);
@@ -1596,12 +1696,16 @@ class StreamingEngine {
 
     const target = `https://www.youtube.com/watch?v=${chosenVid}`;
 
-    let res = await this._runYtDlpOnce(target, proxyUrl, durationMs, chosenVid, isDirect ? 8500 : 10000, signal);
+    // Try fast visionos client first (~10s, bypasses tv EJS stall and passes 1MB PoToken check), then full default
+    let res = await this._runYtDlpOnce(target, proxyUrl, durationMs, chosenVid, 16_000, signal, 'youtube:player_client=visionos');
+    if (!res && !signal?.aborted) {
+      res = await this._runYtDlpOnce(target, proxyUrl, durationMs, chosenVid, 22_000, signal);
+    }
     if (!res && isDirect && settings.youtubeBypassEnabled !== false && !signal?.aborted) {
       try {
         const bypassUrl = await youtubeBypassProxy.ensureStarted();
         if (bypassUrl && !signal?.aborted) {
-          res = await this._runYtDlpOnce(target, bypassUrl, durationMs, chosenVid, 8000, signal);
+          res = await this._runYtDlpOnce(target, bypassUrl, durationMs, chosenVid, 16_000, signal, 'youtube:player_client=visionos');
           if (res) res.usedProxyUrl = bypassUrl;
         }
       } catch (_) {}
@@ -1609,7 +1713,7 @@ class StreamingEngine {
     if (!res && isDirect && !signal?.aborted) {
       const fallbackProxy = await detectAutoProxyUrl();
       if (fallbackProxy && !signal?.aborted) {
-        res = await this._runYtDlpOnce(target, fallbackProxy, durationMs, chosenVid, 7500, signal);
+        res = await this._runYtDlpOnce(target, fallbackProxy, durationMs, chosenVid, 15_000, signal, 'youtube:player_client=visionos');
       }
     }
     return res;
@@ -1625,7 +1729,13 @@ class StreamingEngine {
         {},
         3500
       );
-      if (!resp.ok) return [];
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          this.scClientId = null;
+          this.scClientIdTs = 0;
+        }
+        return [];
+      }
       const json = await resp.json();
       return (json?.data || []).slice(0, limit).map(t => {
         const id = `au_${t.id}`;
@@ -1775,7 +1885,7 @@ class StreamingEngine {
       if (!String(res.mimeType || '').includes('mpegURL')) {
         headers.Range = 'bytes=0-1023';
       }
-      const resp = await this.fetchWithTimeout(res.audioUrl, { headers, redirect: 'follow' }, 3800);
+      const resp = await this.fetchWithTimeout(res.audioUrl, { headers, redirect: 'follow' }, 7500);
       if (!resp.ok && resp.status !== 206) return false;
       const ctype = String(resp.headers.get('content-type') || '').toLowerCase();
       if (ctype.includes('text/html') || ctype.includes('application/json')) return false;
@@ -1795,7 +1905,7 @@ class StreamingEngine {
           ...(res.headers || {}),
           Range: `bytes=${probeStart}-${probeEnd}`
         };
-        const respTail = await this.fetchWithTimeout(res.audioUrl, { headers: probeTailHeaders, redirect: 'follow' }, 3200);
+        const respTail = await this.fetchWithTimeout(res.audioUrl, { headers: probeTailHeaders, redirect: 'follow' }, 5000);
         try { respTail.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
         if (!respTail.ok && respTail.status !== 206) return false;
       }
@@ -1999,7 +2109,7 @@ class StreamingEngine {
         .catch(() => null);
       if (preferUncensored) {
         // Give SoundCloud enough head start (or until it settles) so uncensored originals win over censored label releases
-        const scGateMs = this.scClientId ? 1650 : 3600;
+        const scGateMs = this.scClientId ? 1400 : 1200;
         scGate = Promise.race([
           scRun.then(() => {}),
           new Promise(r => setTimeout(r, scGateMs))
@@ -2152,7 +2262,7 @@ class StreamingEngine {
               return null;
             })
         ),
-        20000
+        28000
       );
     } finally {
       ytAbort.abort();
