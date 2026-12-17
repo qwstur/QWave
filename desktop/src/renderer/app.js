@@ -746,7 +746,7 @@ async function loadAndPlayCurrent(useCrossfade = true, isRetry = false, isAutoCr
 
   try {
     const excludeSources = state.failedSourcesForCurrent ? [...state.failedSourcesForCurrent] : [];
-    const resolved = await window.qwsturs.resolveStream(track, { excludeSources });
+    const resolved = await window.qwsturs.resolveStream(track, { excludeSources, waitForComplete: false });
     if (getCurrentTrack()?.id !== track.id || attemptId !== state.playAttemptId) return;
 
     const isNativeYtTrack = track.source === 'INNERTUBE' || track.source === 'PIPED' || track.source === 'YTDLP' || String(track.id || '').startsWith('yt_');

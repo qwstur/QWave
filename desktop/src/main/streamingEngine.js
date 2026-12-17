@@ -370,8 +370,8 @@ class StreamingEngine {
         const START_READY_BYTES = 64 * 1024;
         const minBytes = Number(track.durationMs || 0) >= 75_000 ? MIN_LONG_TRACK_BYTES : 16_384;
 
-        for (let i = 0; i < urls.length; i += 4) {
-          const batch = urls.slice(i, i + 4);
+        for (let i = 0; i < urls.length; i += 12) {
+          const batch = urls.slice(i, i + 12);
           const buffers = await Promise.all(
             batch.map(async (segUrl) => {
               const segResp = await this.fetchWithTimeout(segUrl, { headers: hdrs, redirect: 'follow' }, 7000);
@@ -1097,18 +1097,18 @@ class StreamingEngine {
   // ---------------------------------------------------------------------------
   async fetchHitmoCandidates(query, limit = 12) {
     const encoded = encodeURIComponent(query);
-    for (const host of HITMO_HOSTS) {
+    return raceFirstNonEmpty(HITMO_HOSTS, async (host) => {
       try {
         const resp = await this.fetchWithTimeout(`${host}/search?q=${encoded}`, {
           headers: { Referer: `${host}/`, 'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.7' }
-        }, 3200);
-        if (!resp.ok) continue;
+        }, 3500);
+        if (!resp.ok) return [];
         const html = await resp.text();
-        const parsed = parseHitmoHtml(html, host, limit);
-        if (parsed.length > 0) return parsed;
-      } catch (_) {}
-    }
-    return [];
+        return parseHitmoHtml(html, host, limit);
+      } catch (_) {
+        return [];
+      }
+    });
   }
 
   async searchHitmo(query, limit = 12) {
@@ -1603,14 +1603,17 @@ class StreamingEngine {
       '-4',
       '--no-playlist',
       '--no-warnings',
-      '--js-runtimes', 'node',
-      '--remote-components', 'ejs:github',
-      '-f', 'bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[protocol^=http]/bestaudio',
-      '--print', '%(id)s\t%(ext)s\t%(duration)s\t%(http_headers)j\t%(url)s'
+      '--js-runtimes', 'node'
     ];
     if (extraExtractorArgs) {
       args.push('--extractor-args', extraExtractorArgs);
+    } else {
+      args.push('--remote-components', 'ejs:github');
     }
+    args.push(
+      '-f', 'bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[protocol^=http]/bestaudio',
+      '--print', '%(id)s\t%(ext)s\t%(duration)s\t%(http_headers)j\t%(url)s'
+    );
     if (proxyUrl) args.push('--proxy', proxyUrl);
     else args.push('--proxy', '');
     args.push(target);
@@ -1894,12 +1897,13 @@ class StreamingEngine {
       const cl = Number(resp.headers.get('content-length') || 0);
       const totalBytes = totalFromCr > 0 ? totalFromCr : (resp.status === 200 ? cl : 0);
       if (totalBytes > 0 && totalBytes < 20_000) return false;
-      if (totalBytes > 0 && Number(durationMs) >= 65_000 && totalBytes < 1_050_000) return false;
+      if (totalBytes > 0 && Number(durationMs) >= 130_000 && totalBytes < 850_000) return false;
+      if (totalBytes > 0 && Number(durationMs) >= 65_000 && totalBytes < 250_000) return false;
       try { resp.body?.cancel?.()?.catch?.(() => {}); } catch (_) {}
       // YouTube PoToken-blocked IOS/ANDROID URLs serve byte 0..1048575 (and even 1048576+1KB), then 403 deeper into the stream
       if (totalBytes > 1_100_000 && /googlevideo\.com/i.test(res.audioUrl)) {
-        const probeStart = Math.max(1_310_720, totalBytes - 1024);
-        const probeEnd = Math.min(totalBytes - 1, probeStart + 1023);
+        const probeStart = Math.max(0, totalBytes - 1024);
+        const probeEnd = totalBytes - 1;
         const probeTailHeaders = {
           'User-Agent': WEB_UA,
           ...(res.headers || {}),
@@ -2093,8 +2097,10 @@ class StreamingEngine {
     const racers = [];
     const quality = settings.audioQuality || 'HIGH';
 
+    const raceStartedAt = Date.now();
     const preferUncensored = settings.preferUncensored !== false;
     let scGate = Promise.resolve();
+    let scSettled = false;
     if (!excludeSources.has('SOUNDCLOUD') && !this.isSourceCoolingDown('SOUNDCLOUD')) {
       const scRun = this.resolveSoundCloud(track.artist, track.title, track.durationMs, preferUncensored)
         .then(async res => {
@@ -2106,14 +2112,19 @@ class StreamingEngine {
           }
           return res;
         })
-        .catch(() => null);
+        .catch(() => null)
+        .finally(() => { scSettled = true; });
       if (preferUncensored) {
-        // Give SoundCloud enough head start (or until it settles) so uncensored originals win over censored label releases
-        const scGateMs = this.scClientId ? 1400 : 1200;
-        scGate = Promise.race([
-          scRun.then(() => {}),
-          new Promise(r => setTimeout(r, scGateMs))
-        ]);
+        // Launch all sources in parallel immediately; only briefly prefer SoundCloud result at finish
+        scGate = (winnerSource) => {
+          if (scSettled || winnerSource === 'SOUNDCLOUD' || winnerSource === 'YTDLP') return Promise.resolve();
+          const remainingBudget = Math.max(0, 850 - (Date.now() - raceStartedAt));
+          if (remainingBudget <= 0) return Promise.resolve();
+          return Promise.race([
+            scRun.then(() => {}),
+            new Promise(r => setTimeout(r, remainingBudget))
+          ]);
+        };
       }
       racers.push({
         key: 'SOUNDCLOUD',
@@ -2122,9 +2133,15 @@ class StreamingEngine {
       });
     }
 
+    const waitPreferUncensored = async (res, sourceKey) => {
+      if (res && preferUncensored && typeof scGate === 'function') {
+        await scGate(sourceKey);
+      }
+      return res;
+    };
+
     if (!excludeSources.has('YANDEX_DIRECT') && this.store.getYandexToken() && !this.isSourceCoolingDown('YANDEX_DIRECT')) {
       const runYandex = async () => {
-        if (preferUncensored) await scGate;
         if (track.yandexId) {
           return this.resolveYandexDirect(track.yandexId, quality, track.durationMs);
         }
@@ -2142,18 +2159,13 @@ class StreamingEngine {
       };
       racers.push({
         key: 'YANDEX_DIRECT',
-        run: () => preferUncensored
-          ? new Promise(r => setTimeout(() => runYandex().then(r).catch(() => r(null)), 400))
-          : runYandex()
+        run: () => waitPreferUncensored(runYandex(), 'YANDEX_DIRECT')
       });
     }
     if (!excludeSources.has('HITMO') && !this.isSourceCoolingDown('HITMO')) {
       racers.push({
         key: 'HITMO',
-        run: async () => {
-          if (preferUncensored) await scGate;
-          return this.resolveHitmo(track.artist, track.title, track.durationMs, preferUncensored);
-        }
+        run: () => waitPreferUncensored(this.resolveHitmo(track.artist, track.title, track.durationMs, preferUncensored), 'HITMO')
       });
     }
     const nativeYtId = (track.source === 'YTDLP' || track.source === 'INNERTUBE' || track.source === 'PIPED' || String(track.id || '').startsWith('yt_'))
@@ -2163,12 +2175,12 @@ class StreamingEngine {
       racers.push({
         key: 'INNERTUBE',
         run: async () => {
-          if (preferUncensored) await scGate;
           const cleanT = cleanTitle(track.title);
           const cleanA = cleanArtist(track.artist);
           const vid = nativeYtId || await this.innerTube.findBestVideoId(track.artist, track.title, cleanA, cleanT, track.durationMs);
           if (!vid) return null;
-          return this.innerTube.resolvePlayerStream(vid, track.durationMs);
+          const res = await this.innerTube.resolvePlayerStream(vid, track.durationMs);
+          return waitPreferUncensored(res, 'INNERTUBE');
         }
       });
     }
@@ -2213,25 +2225,12 @@ class StreamingEngine {
       if (!excludeSources.has('INVIDIOUS')) racers.push({ key: 'INVIDIOUS', run: () => this.resolveInvidious(track.artist, track.title, track.youtubeVideoId) });
     }
 
-    // Stagger yt-dlp fallback cleanly behind scGate when preferUncensored is enabled
+    // Launch yt-dlp right away in parallel (no scGate blocking) so YouTube fallback isn't delayed when needed
     const ytAbort = new AbortController();
     if (!excludeSources.has('YTDLP')) {
       racers.push({
         key: 'YTDLP',
-        run: () => new Promise((resolve) => {
-          let cancelled = false;
-          const onAbort = () => {
-            cancelled = true;
-            resolve(null);
-          };
-          ytAbort.signal.addEventListener('abort', onAbort, { once: true });
-          Promise.resolve(preferUncensored ? scGate : null).then(() => {
-            if (cancelled || ytAbort.signal.aborted) return;
-            this.resolveYtDlp(track.artist, track.title, track.durationMs, nativeYtId, ytAbort.signal)
-              .then(resolve)
-              .catch(() => resolve(null));
-          });
-        })
+        run: () => this.resolveYtDlp(track.artist, track.title, track.durationMs, nativeYtId, ytAbort.signal).catch(() => null)
       });
     }
 
