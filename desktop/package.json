@@ -37,7 +37,7 @@
     "linux": {
       "category": "AudioVideo;Audio;Player;",
       "icon": "assets/icon.png",
-      "maintainer": "qwstur <support@qwstur.music>",
+      "maintainer": "qwstur <qwstur@users.noreply.github.com>",
       "target": [
         {
           "target": "AppImage",

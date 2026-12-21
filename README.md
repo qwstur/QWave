@@ -52,21 +52,14 @@
 ## Скриншоты
 
 <p align="center">
-  <img src="assets/screenshots/desktop-home.jpg" alt="QWave Desktop — Главная и Моя волна" width="49%" />
   <img src="assets/screenshots/desktop-player.jpg" alt="QWave Desktop — Плеер и тексты" width="49%" />
+  <img src="assets/screenshots/desktop-player-alt.jpg" alt="QWave Desktop — Альтернативная обложка" width="49%" />
 </p>
 
 <p align="center">
   <img src="assets/screenshots/android-player.jpg" alt="QWave Android — Альбомный плеер" width="49%" />
   <img src="assets/screenshots/android-lyrics.jpg" alt="QWave Android — Таймкоды и Караоке" width="49%" />
 </p>
-
-<details>
-<summary>Ещё один экран плеера на ПК (тема под обложку и локальные файлы)</summary>
-<p align="center">
-  <img src="assets/screenshots/desktop-player-alt.jpg" alt="QWave Desktop — Альтернативная обложка" width="85%" />
-</p>
-</details>
 
 ---
 

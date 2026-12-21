@@ -2575,16 +2575,19 @@ async function handleGlobalClick(e) {
   if (action === 'replace-current-uncensored') {
     const t = getCurrentTrack();
     if (!t) return showToast('Сначала включите трек');
-    showToast(`Ищем оригинал без цензуры для «${t.title}»…`);
+    showToast(`Ищем оригинал без цензуры (SoundCloud 18+) для «${t.title}»…`);
     try {
       const resolved = await window.qwsturs.findUncensoredStream(t);
       if (getCurrentTrack()?.id !== t.id) return;
+      const playTarget = resolved.isLocal ? resolved.audioUrl : (resolved.proxyUrl || resolved.audioUrl);
+      if (!playTarget) throw new Error('Не получен рабочий адрес аудиопотока');
       const resumeMs = state.currentTimeMs;
-      state.sourceLabel = `${resolved.sourceLabel || 'YouTube'} · 18+`;
+      state.failedSourcesForCurrent?.clear?.();
+      state.lastResolvedSource = resolved.source || null;
+      state.sourceLabel = `${resolved.sourceLabel || 'SoundCloud'} · 18+`;
       updatePlayerChrome();
-      await audio.playUrl(resolved.proxyUrl, t, { useCrossfade: false });
-      if (resumeMs > 1000) audio.seekToMs(resumeMs);
-      showToast(`Включён оригинал (${resolved.sourceLabel || 'YouTube'})`);
+      await audio.playUrl(playTarget, t, { useCrossfade: false, startTimeMs: resumeMs > 1000 ? resumeMs : 0 });
+      showToast(`Включён оригинал 18+ (${resolved.sourceLabel || 'SoundCloud'})`);
     } catch (err) {
       showToast(err?.message || 'Не удалось найти оригинал без цензуры');
     }
@@ -2737,6 +2740,14 @@ async function handleGlobalChange(e) {
       showToast(el.checked ? 'Эко-режим включён' : 'Эко-режим выключен');
     } else if (key === 'discordRpcShowTelegram') {
       showToast(el.checked ? 'Кнопка ТГК в Discord включена' : 'Кнопка ТГК в Discord скрыта');
+    } else if (key === 'useYandexRotor') {
+      if (!el.checked) {
+        state.rotorSessionId = null;
+        state.rotorBatchId = null;
+      }
+      showToast(el.checked ? 'Яндекс Ротор и поток включены' : 'Яндекс Ротор и поток отключены — SoundCloud 18+');
+    } else if (key === 'preferUncensored') {
+      showToast(el.checked ? 'Режим 18+ (без цензуры) включён' : 'Режим 18+ выключен');
     }
     if ((key === 'blockPhonkEnabled' || key === 'blockMadkidEnabled') && el.checked) {
       const blockFn = (t) =>

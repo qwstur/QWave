@@ -100,7 +100,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: libgtk-3-0, libnotify4, libnss3, libxss1, libxtst6, xdg-utils, libatspi2.0-0, libuuid1, libsecret-1-0, libasound2 | libasound2t64
-Maintainer: qwstur <support@qwstur.music>
+Maintainer: qwstur <qwstur@users.noreply.github.com>
 Description: QWave — десктопный музыкальный клиент для Linux
  Полноценный музыкальный клиент QWave на базе Electron:
  онлайн-стриминг (Яндекс Музыка, Hitmo, YouTube Music, SoundCloud, Saavn, Audius),

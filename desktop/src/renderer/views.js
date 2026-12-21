@@ -1010,7 +1010,7 @@ export function renderSettingsView(state) {
         <div class="setting-row">
           <div>
             <label for="setting-uncensored" class="setting-label">Музыка без цензуры (18+)</label>
-            <div class="setting-desc">Искать оригиналы без запикивания (SoundCloud / YouTube) вместо цензурированных версий. Для уже скачанного трека нажмите «18+ для текущего».</div>
+            <div class="setting-desc">Искать оригиналы без запикивания (приоритет SoundCloud 18+, резерв YouTube / Hitmo) вместо цензурированных версий. Для уже скачанного трека нажмите «18+ для текущего».</div>
           </div>
           <div class="header-actions" style="align-items:center;">
             <button type="button" class="btn btn-sm" data-ui="replace-current-uncensored" title="Заменить текущий трек на оригинал 18+">18+ для текущего</button>
@@ -1022,8 +1022,8 @@ export function renderSettingsView(state) {
         </div>
         <div class="setting-row">
           <div>
-            <label for="setting-use-yandex-rotor" class="setting-label">Яндекс Ротор в Моей волне</label>
-            <div class="setting-desc">Использовать серверный поток Яндекс.Музыки (может содержать 30-сек. превью и цензуру)</div>
+            <label for="setting-use-yandex-rotor" class="setting-label">Яндекс Ротор и аудиопоток Яндекса</label>
+            <div class="setting-desc">Использовать серверный поток Яндекс Музыки в Моей волне и для проигрывания треков. Когда выключено, песни НЕ играют из Яндекса (приоритет SoundCloud 18+).</div>
           </div>
           <label class="switch">
             <input id="setting-use-yandex-rotor" type="checkbox" data-setting="useYandexRotor" ${s.useYandexRotor ? 'checked' : ''} />

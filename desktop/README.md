@@ -43,7 +43,7 @@ npm start
 - `npm run dist:win` — Windows `.exe` / `.zip`
 - `npm run dist:mac` — macOS `.zip` (`arm64` + `x64`)
 
-Также в репозитории настроен GitHub Actions ([release.yml](.github/workflows/release.yml)): при пуше любого тега `v*` GitHub автоматически соберёт нативные `.deb`, `.AppImage`, `.exe`-установщик и macOS `.dmg` и прикрепит их к релизу.
+Также в репозитории настроен GitHub Actions ([release.yml](../.github/workflows/release.yml)): при пуше любого тега `v*` GitHub автоматически соберёт нативные `.deb`, `.AppImage`, `.exe`-установщик, macOS `.dmg`/`.zip` и Android `.apk` и прикрепит их к релизу.
 
 ## Возможности
 

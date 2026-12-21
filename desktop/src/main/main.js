@@ -1056,7 +1056,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('settings:update', async (_e, patch) => {
     const updated = store.updateSettings(patch || {});
-    if (patch && patch.preferUncensored !== undefined) {
+    if (patch && (patch.preferUncensored !== undefined || patch.useYandexRotor !== undefined)) {
       streaming.resolvedCache.clear();
       streaming.preResolvedUrls.clear();
     }
@@ -1210,7 +1210,7 @@ function registerIpcHandlers() {
       streaming.searchProgressive(query, (update) => {
         if (Array.isArray(update?.tracks)) latest = update.tracks;
       }),
-      new Promise((resolve) => setTimeout(resolve, 1900))
+      new Promise((resolve) => setTimeout(resolve, 3200))
     ]);
     return latest.slice(0, 32);
   });
@@ -1222,17 +1222,34 @@ function registerIpcHandlers() {
   ipcMain.handle('wave:sendFeedback', (_e, opts) => streaming.sendRotorFeedback(opts));
   ipcMain.handle('stream:findUncensored', async (_e, track) => {
     const resolved = await streaming.resolveUncensoredForTrack(track);
-    // If track was previously cached offline (possibly censored Yandex MP3), replace offline cache in background
-    if (track?.localFilePath && fs.existsSync(track.localFilePath)) {
-      appFetch(resolved.audioUrl, { headers: { 'User-Agent': WEB_UA, ...(resolved.headers || {}) } })
-        .then(async (resp) => {
-          if (!resp.ok) return;
-          const buf = Buffer.from(await resp.arrayBuffer());
-          if (buf.length > 32768) {
-            fs.writeFileSync(track.localFilePath, buf);
+    // Safely replace offline cached file if track was downloaded earlier (avoid overwriting MP3 with .m3u8!)
+    if (track?.id && track?.localFilePath && fs.existsSync(track.localFilePath)) {
+      try {
+        if (resolved?.isLocal && resolved.localFilePath && fs.existsSync(resolved.localFilePath)) {
+          const newExt = path.extname(resolved.localFilePath).toLowerCase() || '.mp3';
+          const oldExt = path.extname(track.localFilePath).toLowerCase();
+          const targetPath = oldExt === newExt
+            ? track.localFilePath
+            : track.localFilePath.slice(0, track.localFilePath.length - oldExt.length) + newExt;
+          fs.copyFileSync(resolved.localFilePath, targetPath);
+          if (targetPath !== track.localFilePath) {
+            try { fs.unlinkSync(track.localFilePath); } catch (_) {}
+            store.upsertTrack({ ...track, localFilePath: targetPath, isDownloaded: true, downloadedAt: Date.now() });
           }
-        })
-        .catch(() => {});
+        } else if (resolved?.audioUrl?.startsWith('http') && !resolved.isHls) {
+          appFetch(resolved.audioUrl, { headers: { 'User-Agent': WEB_UA, ...(resolved.headers || {}) } })
+            .then(async (resp) => {
+              if (!resp.ok) return;
+              const ctype = String(resp.headers.get('content-type') || '').toLowerCase();
+              if (ctype.includes('mpegurl') || ctype.includes('text/html')) return;
+              const buf = Buffer.from(await resp.arrayBuffer());
+              if (buf.length > 32768) {
+                fs.writeFileSync(track.localFilePath, buf);
+              }
+            })
+            .catch(() => {});
+        }
+      } catch (_) {}
     }
     return resolved;
   });
